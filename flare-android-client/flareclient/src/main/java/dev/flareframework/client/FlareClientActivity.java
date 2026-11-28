@@ -61,6 +61,7 @@ import dev.flareframework.client.flare.channel.FlareEnvelope;
 import dev.flareframework.client.nativefeatures.NativeFeatureBridge;
 import dev.flareframework.client.phoenix.PhoenixChannelClient;
 import dev.flareframework.client.flare.channel.FlareMessageDecoder;
+import dev.flareframework.client.flare.cache.FlareScreenCache;
 
 // ── LOCAL ENGINE ADDITIONS ───────────────────────────────────────────────
 // New, self-contained plugin/task/export subsystem — see
@@ -354,6 +355,10 @@ public class FlareClientActivity extends AppCompatActivity {
         getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
 
         setContentView(R.layout.activity_flare_client);
+
+        // Enable the on-disk layer of the layout cache (survives app restarts).
+        // Must run before the first joinChannel() reads the cached hash.
+        FlareScreenCache.init(this);
 
         // 2. Automatically handle OS Status Bar (top) & Navigation Bar (bottom) insets
         FrameLayout flContent = findViewById(R.id.fl_content);
@@ -1179,6 +1184,22 @@ public class FlareClientActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+        /**
+     * Returns join params plus "_layout_hash" (if we hold a cached layout for
+     * this screen). Never mutates the original params object.
+     */
+    private JSONObject withLayoutHash(String screenName, JSONObject params) {
+        String hash = FlareScreenCache.getHash(screenName);
+        if (hash == null) return params;
+        try {
+            JSONObject copy = (params != null) ? new JSONObject(params.toString()) : new JSONObject();
+            copy.put("_layout_hash", hash);
+            return copy;
+        } catch (Exception e) {
+            return params; // never let caching break a join
+        }
+    }
+
     /**
      * GENERIC channel-join used by EVERY mount — content via navigateTo()/
      * navigateBack()/retryCurrentScreen(), and every persistent region via
@@ -1194,7 +1215,10 @@ public class FlareClientActivity extends AppCompatActivity {
     private void joinChannel(Mount mount, String screenName, JSONObject params, Runnable onJoined) {
         mount.screenName = screenName;
         String topic = "flare:" + screenName;
-        mount.channel = socket.channel(topic, params);
+        // Attach our cached layout hash (if any) so the server can skip resending
+        // an unchanged layout. Uses a COPY of params, so backStack /
+        // currentContentParams / entryParams are never polluted.
+        mount.channel = socket.channel(topic, withLayoutHash(screenName, params));
 
         // Route each Phoenix event to the handler, tagging it with `mount` so the
         // handler knows which FrameLayout/pending-set/screenName it's working with.
@@ -1316,6 +1340,45 @@ public class FlareClientActivity extends AppCompatActivity {
 
         try {
             FlareEnvelope parsed = FlareEnvelope.fromInit(envelope);
+
+            // ══ LAYOUT HASH CACHE ═════════════════════════════════════════
+            // By the time we get here the server has ALREADY authenticated,
+            // authorized and mounted us. Cached layout is only ever used when
+            // the server says "layout_cached" AND its hash matches ours.
+            // "state" (live values) is never cached — it is applied in Step 2.
+            // Key = the screen name inside the envelope (not mount.screenName),
+            // so a late init from a screen we already left can't poison the
+            // cache entry of the screen we're on now.
+            String cacheKey = (parsed.screen != null && !parsed.screen.isEmpty())
+                    ? parsed.screen : mount.screenName;
+
+            if (parsed.layoutCached) {
+                FlareScreenCache.Entry cached = FlareScreenCache.get(cacheKey);
+                if (cached == null || parsed.layoutHash == null
+                        || !parsed.layoutHash.equals(cached.hash)) {
+                    // Self-heal: server thinks we have it, we don't. Forget the
+                    // hash and rejoin once WITHOUT it => server sends everything.
+                    Log.w(TAG, "layout_cached but local copy missing/mismatched for "
+                            + cacheKey + " — rejoining without hash");
+                    FlareScreenCache.invalidate(cacheKey);
+                    if (mount.channel != null) {
+                        mount.channel.leave();
+                        mount.channel = null;
+                    }
+                    joinChannel(mount, mount.screenName,
+                            (mount == contentMount) ? currentContentParams : null, null);
+                    return;
+                }
+                parsed.layout = cached.layout;
+                parsed.variables = FlareEnvelope.parseVariables(cached.variables);
+            } else if (parsed.layoutHash != null && parsed.layout != null) {
+                // MISS on a cacheable screen: remember layout + variables skeleton.
+                FlareScreenCache.put(cacheKey, parsed.layoutHash, parsed.layout,
+                        envelope.optJSONArray("variables"));
+            } else {
+                // No hash => screen uses use_cache false (or old server): never cache it.
+                FlareScreenCache.invalidate(cacheKey);
+            }
 
             // ── Step 1: Register variable types ──────────────────────────────
             registerActionPendingVars(parsed.layout);
@@ -1539,6 +1602,17 @@ public class FlareClientActivity extends AppCompatActivity {
 
         try {
             FlareEnvelope parsed = FlareEnvelope.fromLayoutUpdate(envelope);
+
+            // Hot update: replace our cached copy with the new version (or drop it
+            // if this screen isn't cacheable).
+            String luKey = (parsed.screen != null && !parsed.screen.isEmpty())
+                    ? parsed.screen : mount.screenName;
+            if (parsed.layoutHash != null && parsed.layout != null) {
+                FlareScreenCache.put(luKey, parsed.layoutHash, parsed.layout,
+                        envelope.optJSONArray("variables"));
+            } else {
+                FlareScreenCache.invalidate(luKey);
+            }
 
             // Reset the global pending flag on layout refresh (unchanged behavior)
             globalVarsController.putOrUpdate(new Variable.BooleanVariable(PENDING_VAR, false));

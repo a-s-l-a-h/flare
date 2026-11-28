@@ -37,6 +37,33 @@ defmodule Flare.Layout do
   also get the updated layout. This keeps the cache consistent with
   what connected users received.
 
+  ## Layout hash (client-side layout caching)  — NEW
+
+  Every time a screen's static JSON is loaded into RAM (startup warm_cache,
+  Flare.update_layout/2, ETS-miss recovery) we compute ONE SHA-256 hash of
+  the raw file bytes:
+
+      sha256("v1:" <> screen_name <> <<0>> <> layout_bytes <> <<0>> <> state_bytes)
+
+  * The hash lives ONLY in RAM (inside the ETS entry). Nothing is written to
+    disk on the server.
+  * Same file bytes => same hash, across restarts and across servers.
+  * Any 1-byte edit => completely different hash.
+  * Bump "v1:" if the envelope format ever changes incompatibly.
+
+  The client sends the hash it already holds as the `_layout_hash` join param.
+  Flow on every join (auth, authorize/2 and mount/2 ALWAYS run first):
+
+    * hash matches (and screen uses cache) -> HIT: envelope has NO layout/variables,
+      only `layout_cached: true`, `layout_hash`, fresh `state`, `scaffold`.
+    * otherwise -> MISS: full layout + variables + `layout_hash`.
+    * `use_cache false` screens never send a hash and never produce a HIT, so
+      live JSON edits in development always show up immediately.
+
+  What is cached by the client: ONLY `layout` and `variables` (static template
+  + type/default skeleton from state/<screen>.json). `state` (live user values)
+  is NEVER cached — it is rebuilt from mount/2 and sent fresh on every join.
+
   ## User state isolation
 
   The ETS cache holds ONLY static JSON template files (layout + state
@@ -76,43 +103,52 @@ defmodule Flare.Layout do
         # Reuse the existing table rather than crashing.
         Flare.Logger.info(__MODULE__, "ETS layout cache already exists, reusing")
     end
+
     :ok
   end
 
-
   @doc """
-Eager-loads layout and state JSON for all screens that have use_cache true.
+  Eager-loads layout and state JSON for all screens that have use_cache true.
 
-Called by Flare.Application after the supervisor tree starts, using the
-list from `router.registered_screens()`. Each screen's module is checked
-for `use_cache true` — if so, files are read from disk and inserted into
-ETS immediately.
+  Called by Flare.Application after the supervisor tree starts, using the
+  list from `router.registered_screens()`. Each screen's module is checked
+  for `use_cache true` — if so, files are read from disk and inserted into
+  ETS immediately.
 
-When `config :flare, optimize: true`, layout and variables are also
-gzip-compressed at this point and stored alongside the decoded maps in ETS.
-Compression happens ONCE here at startup — every subsequent join for that
-screen reads the pre-compressed binary directly from ETS and hands it to
-the serializer without any repeated compression work.
+  NEW: at the same moment, each screen's layout hash is computed (in RAM
+  only) and stored inside the ETS entry.
 
-Screens with `use_cache false` are completely unaffected — they are skipped
-here and always read fresh from disk at join time with no compression.
+  When `config :flare, optimize: true`, layout and variables are also
+  gzip-compressed at this point and stored alongside the decoded maps in ETS.
+  Compression happens ONCE here at startup — every subsequent join for that
+  screen reads the pre-compressed binary directly from ETS and hands it to
+  the serializer without any repeated compression work.
 
-Any file read error at startup raises immediately with a clear message
-so the developer knows before any user connects — not at the first join.
-"""
+  Screens with `use_cache false` are completely unaffected — they are skipped
+  here and always read fresh from disk at join time with no compression.
+
+  Any file read error at startup raises immediately with a clear message
+  so the developer knows before any user connects — not at the first join.
+  """
   def warm_cache(registered_screens) do
     optimize = Application.get_env(:flare, :optimize, false)
-    Flare.Logger.info(__MODULE__, "Warming layout cache for #{length(registered_screens)} screens (optimize: #{optimize})")
+
+    Flare.Logger.info(
+      __MODULE__,
+      "Warming layout cache for #{length(registered_screens)} screens (optimize: #{optimize})"
+    )
 
     Enum.each(registered_screens, fn {screen_name, screen_module, _opts} ->
       if screen_module.__use_cache__() do
         Flare.Logger.info(__MODULE__, "Loading to ETS: #{screen_name} (#{inspect(screen_module)})")
-        {layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
+
+        # NEW: load_files_from_disk!/2 now also returns the layout hash.
+        {layout_hash, layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
 
         # Build the cache entry — plain maps, or plain maps + pre-compressed binaries.
         # The serializer (Flare.Serializer) reads the pre-compressed binaries and
         # writes them directly into binary WebSocket frames without re-compressing.
-        entry = build_cache_entry(layout_json, state_json, optimize)
+        entry = build_cache_entry(layout_hash, layout_json, state_json, optimize)
         :ets.insert(@cache_table, {screen_name, entry})
       else
         Flare.Logger.info(__MODULE__, "Skipping ETS (use_cache false): #{screen_name}")
@@ -129,7 +165,8 @@ so the developer knows before any user connects — not at the first join.
   Not needed for normal deploys (node restart clears ETS automatically).
   Useful if you edit a layout file on a live node without using
   Flare.update_layout/2. After calling this, the next join for that
-  screen will read from disk and repopulate the cache.
+  screen will read from disk, recompute the hash in RAM, and repopulate
+  the cache.
   """
   def invalidate(screen_name) do
     :ets.delete(@cache_table, screen_name)
@@ -142,16 +179,18 @@ so the developer knows before any user connects — not at the first join.
   # ---------------------------------------------------------------------------
 
   @doc false
-      def build_init_envelope(screen_module, screen_name, assigns, scaffold \\ nil) do
-        Flare.Logger.info(__MODULE__, "Building INIT for: #{screen_name}")
+  # client_hash = the `_layout_hash` the client sent on join (or nil).
+  # Both new params are optional (defaults), so every existing caller keeps working.
+  def build_init_envelope(screen_module, screen_name, assigns, scaffold \\ nil, client_hash \\ nil) do
+    Flare.Logger.info(__MODULE__, "Building INIT for: #{screen_name}")
 
     # IMPORTANT: assigns is this user's own runtime state from their
     # UserState GenServer. It is NEVER stored in ETS. We only read
     # the static layout/state JSON from cache here.
     #
     # load_files/2 returns a tagged cache entry:
-    #   {:plain, layout_map, state_map}           — use_cache false OR optimize false
-    #   {:optimized, layout_gz, vars_gz, state_map} — use_cache true AND optimize true
+    #   {:plain, hash, layout_map, state_map}             — use_cache false OR optimize false
+    #   {:optimized, hash, layout_gz, vars_gz, state_map} — use_cache true AND optimize true
     #
     # For :plain entries, we put the decoded maps directly into the envelope map.
     # Phoenix JSON-encodes them normally → text WebSocket frame. Identical to before.
@@ -162,53 +201,82 @@ so the developer knows before any user connects — not at the first join.
     # The maps themselves never go through Jason.encode! in this path — the
     # compressed bytes stored in ETS are written directly to the wire.
     entry = load_files(screen_module, screen_name)
+    server_hash = entry_hash(entry)
+    use_cache? = screen_module.__use_cache__()
 
+    # `assigns` is never part of the layout hash and never cached by clients.
     base = %{
-          "screen" => screen_name,
-          "state"  => stringify_keys(assigns)
-        }
+      "screen" => screen_name,
+      "state" => stringify_keys(assigns)
+    }
 
-        # Only add "scaffold" if the screen actually declared one in the router.
-        # Absence (nil) means the client leaves current region visibility as-is —
-        # this keeps every screen that hasn't opted in behaving exactly as before.
-        base =
-          if scaffold do
-            Map.put(base, "scaffold", Enum.map(scaffold, &to_string/1))
-          else
-            base
-          end
+    # Only add "scaffold" if the screen actually declared one in the router.
+    # Absence (nil) means the client leaves current region visibility as-is —
+    # this keeps every screen that hasn't opted in behaving exactly as before.
+    base =
+      if scaffold do
+        Map.put(base, "scaffold", Enum.map(scaffold, &to_string/1))
+      else
+        base
+      end
 
+    cond do
+      # HIT: client already holds exactly this version of the static layout.
+      # We skip "layout" and "variables" entirely. Because there is no
+      # {:gz, _} layout in the payload, Flare.Serializer automatically sends
+      # this as a tiny JSON text frame instead of a binary frame.
+      use_cache? and is_binary(client_hash) and client_hash == server_hash ->
+        Flare.Logger.debug(__MODULE__, "Layout hash HIT (layout not sent): #{screen_name}")
+
+        base
+        |> Map.put("layout_cached", true)
+        |> Map.put("layout_hash", server_hash)
+
+      # MISS on a cached screen: send everything + the hash so the client can store it.
+      use_cache? ->
+        base
+        |> Map.put("layout_hash", server_hash)
+        |> put_layout_field(entry)
+        |> put_variables_field(entry)
+
+      # use_cache false (dev): always full payload, no hash => client never caches it,
+      # so live JSON edits show up immediately.
+      true ->
         base
         |> put_layout_field(entry)
         |> put_variables_field(entry)
-      end
+    end
+  end
 
   @doc false
   def build_patch_envelope(screen_name, diff) do
     Flare.Logger.debug(__MODULE__, "Building PATCH for: #{screen_name}")
+
     %{
       "screen" => screen_name,
-      "state"  => stringify_keys(diff)
+      "state" => stringify_keys(diff)
     }
   end
 
   @doc """
-Returns the atom names of variables this screen declares in its state/<screen>.json.
-Used by Flare.Channel to scope what UserState.get_all/1 restores on join, so a
-screen never receives another screen's leaked keys (e.g. lists/maps that were
-never meant for it).
-"""
-def declared_variable_names(screen_module, screen_name) do
-  entry = load_files(screen_module, screen_name)
+  Returns the atom names of variables this screen declares in its state/<screen>.json.
+  Used by Flare.Channel to scope what UserState.get_all/1 restores on join, so a
+  screen never receives another screen's leaked keys (e.g. lists/maps that were
+  never meant for it).
+  """
+  def declared_variable_names(screen_module, screen_name) do
+    entry = load_files(screen_module, screen_name)
 
-  variables =
-    case entry do
-      {:plain, _layout, state_json} -> state_json["variables"] || []
-      {:optimized, _layout_gz, _vars_gz, state_json} -> state_json["variables"] || []
-    end
+    # NOTE: the cache tuples now carry a hash as their 2nd element, so these
+    # patterns must match that shape.
+    variables =
+      case entry do
+        {:plain, _hash, _layout, state_json} -> state_json["variables"] || []
+        {:optimized, _hash, _layout_gz, _vars_gz, state_json} -> state_json["variables"] || []
+      end
 
-  Enum.map(variables, fn %{"name" => name} -> String.to_atom(name) end)
-end
+    Enum.map(variables, fn %{"name" => name} -> String.to_atom(name) end)
+  end
 
   @doc false
   def build_patch_with_directives_envelope(screen_name, diff, directives) do
@@ -223,18 +291,22 @@ end
     # Always bypass ETS for hot layout updates — read the latest file from
     # disk unconditionally, regardless of use_cache setting.
     # This ensures the pushed layout is always the current file on disk.
-    {layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
+    # This also recomputes the layout hash in RAM from the fresh file bytes.
+    {layout_hash, layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
 
     # Re-build the cache entry with current optimize setting so the refreshed
     # ETS entry matches what we are about to send. If optimize was true when
     # the server started, it is still true now — we compress the fresh layout.
     optimize = Application.get_env(:flare, :optimize, false)
-    entry    = build_cache_entry(layout_json, state_json, optimize)
+    entry = build_cache_entry(layout_hash, layout_json, state_json, optimize)
 
-    # Refresh ETS so NEW joins AFTER this hot-push also get the fresh layout.
-    # We store the fully-built entry (which may include pre-compressed binaries)
-    # so new joins are consistent with what currently-connected users received.
-    if screen_module.__use_cache__() do
+    use_cache? = screen_module.__use_cache__()
+
+    # Refresh ETS so NEW joins AFTER this hot-push also get the fresh layout
+    # (and the fresh hash). We store the fully-built entry (which may include
+    # pre-compressed binaries) so new joins are consistent with what
+    # currently-connected users received.
+    if use_cache? do
       :ets.insert(@cache_table, {screen_name, entry})
       Flare.Logger.info(__MODULE__, "ETS refreshed after hot update: #{screen_name}")
     end
@@ -244,11 +316,14 @@ end
     # which routes through Flare.Serializer automatically.
     base = %{"screen" => screen_name}
 
+    # Send the new hash so the client's cached copy is replaced immediately.
+    # use_cache false screens send no hash, so clients never cache them.
+    base = if use_cache?, do: Map.put(base, "layout_hash", layout_hash), else: base
+
     base
     |> put_layout_field(entry)
     |> put_variables_field(entry)
   end
-
 
   # ---------------------------------------------------------------------------
   # Private — cache entry construction
@@ -257,24 +332,30 @@ end
   # Cache entry tagged tuples — the tag tells load_files_from_ets what is stored,
   # and tells put_layout_field / put_variables_field how to build the envelope.
   #
+  # NEW: every tuple now carries the layout hash as its 2nd element.
+  #
   # :plain   — optimize false OR use_cache false screens (always plain decoded maps)
-  #   Stored as: {:plain, layout_map, state_map}
+  #   Stored as: {:plain, hash, layout_map, state_map}
   #   Envelope:  "layout" => layout_map, "variables" => [...] (normal JSON encoding)
   #
   # :optimized — use_cache true AND optimize true
-  #   Stored as: {:optimized, layout_gz_binary, vars_gz_binary, state_map}
+  #   Stored as: {:optimized, hash, layout_gz_binary, vars_gz_binary, state_map}
   #   Envelope:  "layout" => {:gz, layout_gz}, "variables" => {:gz, vars_gz}
   #   The {:gz, binary} tags are detected by Flare.Serializer which extracts
   #   the raw bytes and writes them into binary WebSocket frames — no re-compression,
   #   no base64 encoding, zero overhead beyond 9 bytes of frame header.
 
-  defp build_cache_entry(layout_json, state_json, false = _optimize) do
+  # Extracts the hash from either tuple shape.
+  defp entry_hash({:plain, hash, _layout, _state}), do: hash
+  defp entry_hash({:optimized, hash, _layout_gz, _vars_gz, _state}), do: hash
+
+  defp build_cache_entry(layout_hash, layout_json, state_json, false = _optimize) do
     # optimize false — store plain decoded Elixir maps.
     # Jason.encode! runs at send time for each join (normal Phoenix behavior).
-    {:plain, layout_json, state_json}
+    {:plain, layout_hash, layout_json, state_json}
   end
 
-  defp build_cache_entry(layout_json, state_json, true = _optimize) do
+  defp build_cache_entry(layout_hash, layout_json, state_json, true = _optimize) do
     # optimize true — compress both layout and variables right now, once.
     # Jason.encode! produces minified (compact) JSON — no whitespace, smallest possible.
     # :zlib.gzip/1 then compresses the UTF-8 bytes.
@@ -283,26 +364,26 @@ end
     variables = state_json["variables"] || []
 
     layout_gz = layout_json |> Jason.encode!() |> :zlib.gzip()
-    vars_gz   = variables   |> Jason.encode!() |> :zlib.gzip()
+    vars_gz = variables |> Jason.encode!() |> :zlib.gzip()
 
     Flare.Logger.debug(
       __MODULE__,
       "Compressed layout: #{byte_size(layout_gz)}b " <>
-      "(was #{byte_size(Jason.encode!(layout_json))}b), " <>
-      "variables: #{byte_size(vars_gz)}b"
+        "(was #{byte_size(Jason.encode!(layout_json))}b), " <>
+        "variables: #{byte_size(vars_gz)}b"
     )
 
-    {:optimized, layout_gz, vars_gz, state_json}
+    {:optimized, layout_hash, layout_gz, vars_gz, state_json}
   end
 
   # Put the layout field into the envelope map.
   # :plain  → standard "layout" key with decoded map (normal Phoenix JSON path)
   # :optimized → {:gz, binary} tagged value; Flare.Serializer extracts and writes raw
-  defp put_layout_field(envelope, {:plain, layout_json, _state_json}) do
+  defp put_layout_field(envelope, {:plain, _hash, layout_json, _state_json}) do
     Map.put(envelope, "layout", layout_json)
   end
 
-  defp put_layout_field(envelope, {:optimized, layout_gz, _vars_gz, _state_json}) do
+  defp put_layout_field(envelope, {:optimized, _hash, layout_gz, _vars_gz, _state_json}) do
     # {:gz, binary} is a private Flare contract between layout.ex and serializer.ex.
     # No other code ever sees or uses this tuple format.
     # The serializer pattern-matches on it in build_binary_frame/1.
@@ -312,11 +393,11 @@ end
   # Put the variables field into the envelope map.
   # :plain  → standard "variables" key with decoded list
   # :optimized → {:gz, binary} tagged value
-  defp put_variables_field(envelope, {:plain, _layout_json, state_json}) do
+  defp put_variables_field(envelope, {:plain, _hash, _layout_json, state_json}) do
     Map.put(envelope, "variables", state_json["variables"] || [])
   end
 
-  defp put_variables_field(envelope, {:optimized, _layout_gz, vars_gz, _state_json}) do
+  defp put_variables_field(envelope, {:optimized, _hash, _layout_gz, vars_gz, _state_json}) do
     Map.put(envelope, "variables", {:gz, vars_gz})
   end
 
@@ -333,12 +414,13 @@ end
       load_files_from_ets(screen_module, screen_name)
     else
       # use_cache false — always read from disk, never touch ETS, never compress.
-      # Returns {:plain, layout_map, state_map} so the rest of the pipeline
+      # Returns {:plain, hash, layout_map, state_map} so the rest of the pipeline
       # (put_layout_field, put_variables_field) works identically for both cases.
       # This screen will always send plain JSON regardless of the optimize setting.
       Flare.Logger.debug(__MODULE__, "use_cache false — reading disk (no compression): #{screen_name}")
-      {layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
-      {:plain, layout_json, state_json}
+
+      {layout_hash, layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
+      {:plain, layout_hash, layout_json, state_json}
     end
   end
 
@@ -358,33 +440,60 @@ end
         Flare.Logger.error(
           __MODULE__,
           "ETS cache MISS for '#{screen_name}' — was warm_cache called? " <>
-          "Reading from disk and repopulating cache. This is a one-time recovery."
+            "Reading from disk and repopulating cache. This is a one-time recovery."
         )
+
         optimize = Application.get_env(:flare, :optimize, false)
-        {layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
-        entry = build_cache_entry(layout_json, state_json, optimize)
+        {layout_hash, layout_json, state_json} = load_files_from_disk!(screen_module, screen_name)
+        entry = build_cache_entry(layout_hash, layout_json, state_json, optimize)
         :ets.insert(@cache_table, {screen_name, entry})
         entry
     end
   end
 
   # ---------------------------------------------------------------------------
-  # Private — disk reading (the only place File.read is ever called)
+  # Private — disk reading (the only place File.read is ever called) + hashing
   # ---------------------------------------------------------------------------
 
   # Reads layout/ and state/ JSON files from disk for the given screen.
   # Raises with a clear developer message if the required layout file is missing.
-  # Returns {layout_json, state_json} where both are decoded Elixir maps.
+  # Returns {layout_hash, layout_json, state_json}:
+  #   - layout_json / state_json are decoded Elixir maps (as before)
+  #   - layout_hash is a 64-char lowercase hex SHA-256 string (NEW)
+  #
+  # The hash is computed from the RAW file bytes (not from re-encoded maps),
+  # so it is identical on every server and after every restart for the same
+  # files — map key ordering can never change it.
   defp load_files_from_disk!(screen_module, screen_name) do
     screen_dir = get_screen_dir!(screen_module)
 
     layout_path = Path.join([screen_dir, "layout", "#{screen_name}.json"])
-    state_path  = Path.join([screen_dir, "state",  "#{screen_name}.json"])
+    state_path = Path.join([screen_dir, "state", "#{screen_name}.json"])
 
-    layout_json = read_json_required!(layout_path, screen_module)
-    state_json  = read_json_optional(state_path)
+    layout_bytes = read_bytes_required!(layout_path, screen_module)
+    state_bytes = read_bytes_optional(state_path)
 
-    {layout_json, state_json}
+    layout_json = Jason.decode!(layout_bytes)
+
+    # State file is optional — screens with no server-side variables need none.
+    # Missing file => empty variables map, exactly the same default as before.
+    state_json =
+      case state_bytes do
+        nil -> %{"variables" => []}
+        bytes -> Jason.decode!(bytes)
+      end
+
+    layout_hash = compute_layout_hash(screen_name, layout_bytes, state_bytes || "")
+
+    {layout_hash, layout_json, state_json}
+  end
+
+  # sha256("v1:" <> screen_name <> <<0>> <> layout_bytes <> <<0>> <> state_bytes)
+  # <<0>> separators prevent boundary ambiguity between the three parts.
+  # Needs :crypto in extra_applications (flare/mix.exs).
+  defp compute_layout_hash(screen_name, layout_bytes, state_bytes) do
+    :crypto.hash(:sha256, ["v1:", screen_name, <<0>>, layout_bytes, <<0>>, state_bytes])
+    |> Base.encode16(case: :lower)
   end
 
   defp get_screen_dir!(screen_module) do
@@ -403,10 +512,12 @@ end
     end
   end
 
-  defp read_json_required!(path, screen_module) do
+  # Replaces the old read_json_required!/2 — returns RAW bytes (decoding and
+  # hashing both happen in load_files_from_disk!/2).
+  defp read_bytes_required!(path, screen_module) do
     case File.read(path) do
       {:ok, contents} ->
-        Jason.decode!(contents)
+        contents
 
       {:error, reason} ->
         raise """
@@ -421,12 +532,12 @@ end
     end
   end
 
-  # State file is optional — screens with no server-side variables need none.
-  # Returns an empty variables map if absent rather than raising.
-  defp read_json_optional(path) do
+  # Replaces the old read_json_optional/1 — returns RAW bytes, or nil when
+  # the (optional) state file is absent.
+  defp read_bytes_optional(path) do
     case File.read(path) do
-      {:ok, contents} -> Jason.decode!(contents)
-      {:error, _}     -> %{"variables" => []}
+      {:ok, contents} -> contents
+      {:error, _} -> nil
     end
   end
 

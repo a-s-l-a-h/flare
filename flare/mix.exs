@@ -15,7 +15,8 @@ defmodule Flare.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      # :crypto is needed by Flare.Layout for the SHA-256 layout hash.
+      extra_applications: [:logger, :crypto],
       mod: {Flare.Application, []}
     ]
   end

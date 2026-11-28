@@ -8,7 +8,7 @@ defmodule FlareAppTemplate.FlareApp.Screens.Counter do
   alias FlareAppTemplate.Core.Counters.Counter, as: CounterRecord
 
   screen_dir __DIR__
-  use_cache false # set false in development time
+  use_cache true # set false in development time
 
   @impl true
   def mount(_params, socket) do

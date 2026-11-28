@@ -22,6 +22,14 @@ public class FlareEnvelope {
     public JSONObject state;
     public List<VariableDef> variables;
 
+    // ── LAYOUT HASH CACHE ────────────────────────────────────────────────
+    // layoutHash:   server's hash of the static layout+variables (null if the
+    //               screen has use_cache false or the server is an old version).
+    // layoutCached: true => server did NOT send layout/variables because the
+    //               client's hash matched; use the local cache instead.
+    public String layoutHash;
+    public boolean layoutCached;
+
     public static class VariableDef {
         public String name;
         public String type;
@@ -38,6 +46,8 @@ public class FlareEnvelope {
     public static FlareEnvelope fromInit(JSONObject json) {
         FlareEnvelope env = new FlareEnvelope();
         env.screen = json.optString("screen");
+        env.layoutHash = json.isNull("layout_hash") ? null : json.optString("layout_hash", null);
+        env.layoutCached = json.optBoolean("layout_cached", false);
 
         // ── Fix: Give DivKit exactly the JSON structure it expects ──
         JSONObject rawLayout = json.optJSONObject("layout");
@@ -67,7 +77,7 @@ public class FlareEnvelope {
         return fromInit(json);
     }
 
-    private static List<VariableDef> parseVariables(JSONArray array) {
+    public static List<VariableDef> parseVariables(JSONArray array) {
         List<VariableDef> list = new ArrayList<>();
         if (array == null) return list;
 

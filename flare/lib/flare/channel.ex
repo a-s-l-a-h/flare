@@ -68,6 +68,13 @@ defmodule Flare.Channel do
   # ---------------------------------------------------------------------------
 
   defp do_join(screen_name, params, channel_socket, user_id) do
+    # ── LAYOUT HASH CACHE ──────────────────────────────────────────────────
+    # The client may send its cached layout hash as the internal join param
+    # "_layout_hash". We pop it OUT of params here and rebind `params`, so
+    # topic/2, authorize/2 and mount/2 below never see this internal key.
+    # client_hash is only used at the very end to build the init envelope.
+    {client_hash, params} = Map.pop(params || %{}, "_layout_hash")
+
     # Start UserState for this user — idempotent, safe to call if already running.
     # Must happen before any state read below.
     Flare.UserState.ensure_started(user_id)
@@ -105,7 +112,7 @@ defmodule Flare.Channel do
     # ─────────────────────────────────────────────────────────────────────────
     case check_authorization(screen_module, screen_name, user_id, params, router) do
           :ok ->
-            do_mount(screen_name, params, channel_socket, user_id, screen_module, router)
+            do_mount(screen_name, params, channel_socket, user_id, screen_module, router, client_hash)
 
           {:error, reason} ->
         Flare.Logger.error(
@@ -120,7 +127,7 @@ defmodule Flare.Channel do
   # do_mount — runs only after authorization passes
   # ---------------------------------------------------------------------------
 
-  defp do_mount(screen_name, params, channel_socket, user_id, screen_module, router) do
+  defp do_mount(screen_name, params, channel_socket, user_id, screen_module, router, client_hash) do
         # Restore this user's own runtime state from their UserState GenServer.
         # This is completely separate from the ETS layout cache.
         # User state is never shared between users, never stored in ETS.
@@ -164,7 +171,9 @@ saved_assigns =
             # nil means "screen declared no scaffold: option" — client leaves regions untouched.
             # [] means "this screen explicitly wants every scaffold region hidden".
             scaffold = get_router_scaffold(router, screen_name)
-            envelope = Flare.Layout.build_init_envelope(screen_module, screen_name, mounted_socket.assigns, scaffold)
+            # client_hash lets Flare.Layout answer with a tiny "layout_cached" envelope
+            # when the client already holds this exact layout version.
+            envelope = Flare.Layout.build_init_envelope(screen_module, screen_name, mounted_socket.assigns, scaffold, client_hash)
         new_channel_socket = assign(channel_socket, :flare_socket, mounted_socket)
         send(self(), {:push_init, envelope})
         {:ok, new_channel_socket}

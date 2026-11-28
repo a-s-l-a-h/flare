@@ -15,6 +15,7 @@ import screenErrorScreenJson from "./screen-error-screen.json";
 // flare/LOCAL_ENGINE_PROTOCOL.md for the full cross-platform contract.
 import { FlareClientPluginEngine } from "./plugin/flare-client-plugin-engine";
 import { createClientPluginContext } from "./plugin/flare-client-plugin-context";
+import { FlareScreenCache } from "./flare-screen-cache.js";
 import { dispatchClientTask } from "./task/flare-client-task-engine";
 import { executeDirective } from "./flare-directive-handler";
 import { FlareExportedVariables } from "./export/flare-exported-variables";
@@ -509,7 +510,13 @@ export class FlareClient {
 
     mount.screenName = screenName;
     
-    const channel = this.socket.channel(`flare:${screenName}`, params);
+    // Attach our cached layout hash (if any) on a COPY of params, so the URL
+    // bar (_pushUrl) and _pendingParams never get "_layout_hash" in them.
+    const joinParams = { ...(params || {}) };
+    const cachedHash = FlareScreenCache.getHash(screenName);
+    if (cachedHash) joinParams._layout_hash = cachedHash;
+
+    const channel = this.socket.channel(`flare:${screenName}`, joinParams);
     mount.channel = channel;
 
     channel.on("init", async (envelope) => {
@@ -584,6 +591,39 @@ export class FlareClient {
   // ---------------------------------------------------------------------------
   async _handleInit(envelope, mount) {
     this.log(`📥 INIT received [${mount.screenName}]`, envelope);
+
+    // ══ LAYOUT HASH CACHE ═════════════════════════════════════════════
+    // The server has ALREADY authenticated/authorized/mounted us before this
+    // arrives. Cached layout is only used when the server says
+    // "layout_cached" AND its hash equals ours. "state" (live values) is
+    // never cached — it is applied below as usual.
+    // Key = screen name inside the envelope, so a late init from a screen we
+    // already left can't poison the entry of the current screen.
+    const cacheKey = envelope.screen || mount.screenName;
+
+    if (envelope.layout_cached) {
+      const cached = FlareScreenCache.get(cacheKey);
+      if (!cached || !envelope.layout_hash || cached.hash !== envelope.layout_hash) {
+        // Self-heal: forget the hash and rejoin once WITHOUT it => full payload.
+        console.warn(`[Flare] layout_cached but local copy missing/mismatched for ${cacheKey} — rejoining`);
+        FlareScreenCache.invalidate(cacheKey);
+        if (mount.channel) { mount.channel.leave(); mount.channel = null; }
+        const cleanParams = mount === this.content ? (this._pendingParams || {}) : {};
+        const onJoined = mount === this.content
+          ? () => this._pushUrl(mount.screenName, cleanParams)
+          : undefined;
+        this._joinChannel(mount, mount.screenName, cleanParams, onJoined);
+        return;
+      }
+      envelope.layout = cached.layout;
+      envelope.variables = cached.variables;
+    } else if (envelope.layout_hash && envelope.layout) {
+      // MISS on a cacheable screen: remember layout + variables skeleton.
+      FlareScreenCache.put(cacheKey, envelope.layout_hash, envelope.layout, envelope.variables);
+    } else {
+      // No hash => use_cache false screen (or old server): never cache it.
+      FlareScreenCache.invalidate(cacheKey);
+    }
 
     // Register per-action pending variables by scanning the layout JSON tree.
     this._registerActionPendingVars(envelope.layout);
@@ -746,6 +786,14 @@ export class FlareClient {
   // ---------------------------------------------------------------------------
   async _handleLayoutUpdate(envelope, mount) {
     this.log(`📥 LAYOUT_UPDATE received [${mount.screenName}]`, envelope);
+    
+    // Hot update: replace our cached copy (or drop it if this screen isn't cacheable).
+    const luKey = envelope.screen || mount.screenName;
+    if (envelope.layout_hash && envelope.layout) {
+      FlareScreenCache.put(luKey, envelope.layout_hash, envelope.layout, envelope.variables);
+    } else {
+      FlareScreenCache.invalidate(luKey);
+    }
 
     // Save current variable values before destroying the renderer.
     const savedValues = {};
