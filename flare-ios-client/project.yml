@@ -1,0 +1,27 @@
+name: FlareApp
+options:
+  bundleIdPrefix: dev.flareframework
+  deploymentTarget:
+    iOS: "14.0"
+  xcodeVersion: "15.4"
+packages:
+  FlareClient:
+    path: .
+targets:
+  FlareApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: FlareApp
+        excludes:
+          - "Info.plist"
+    dependencies:
+      - package: FlareClient
+        product: FlareClient
+      - package: FlareClient
+        product: FlareClientExtensionsBuiltin
+    settings:
+      TARGETED_DEVICE_FAMILY: "1,2"
+      SWIFT_VERSION: "5.9"
+      GENERATE_INFOPLIST_FILE: NO
+      INFOPLIST_FILE: FlareApp/Info.plist

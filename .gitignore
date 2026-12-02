@@ -108,3 +108,29 @@ yarn.lock
 # Ignore all dist folders
 dist/
 **/dist/
+
+
+
+# ==========================================
+# iOS / Xcode / Swift (flare-ios-client)
+# ==========================================
+DerivedData/
+xcuserdata/
+*.xcuserdatad/
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM
+*.dSYM.zip
+*.xcodeproj/
+*.xcworkspace/
+.build/
+.swiftpm/
+.spm_packages/
+Pods/
+*.p12
+*.mobileprovision
+*.cer
+*.key
+*.pem
