@@ -17,7 +17,7 @@ how to build a new project on top of it.
 ---
 
 ---
-Early flare ios client development attempt : https://github.com/a-s-l-a-h/flare-ios-client
+Early flare ios client development attempt : https://github.com/a-s-l-a-h/flare-ios-client_v0.1_4   ( This flare ios client now added to this flare main repo )
 
 ---
 
