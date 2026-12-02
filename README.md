@@ -9,7 +9,7 @@ itself (the `flare/` library). It explains the architecture, every public
 API, the screen lifecycle, state management, caching, authentication, and
 how to build a new project on top of it.
 
-> ⚠️ **This is a proof of concept — version 0.5, not production ready.**
+> ⚠️ **This is a proof of concept — version 0.01, not production ready.**
 > It demonstrates the SDUI architecture and core ideas. APIs will change. Use it to understand the pattern, run the demo, and build on these concepts.
 
 ---
