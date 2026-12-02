@@ -1,27 +1,32 @@
 # FLARE: Complete Code-Generation Specification
 
-Stack: Elixir ≥ 1.14 · Phoenix ~> 1.8 · Flare 0.1.0 (path dependency) · DivKit 32.52.0 (Web `@divkitframework/divkit`, Android `com.yandex.div:*`).
+Stack: Elixir ≥ 1.14 · Phoenix ~> 1.8 · Flare 0.1.0 (path dependency) · DivKit 32.52.0 (Web `@divkitframework/divkit`, Android `com.yandex.div:*`, iOS `divkit-ios` exact 32.52.0).
 
-This guide was derived from the source code, not from the READMEs. Several README sections are outdated (see §13). **When this guide and a README disagree, this guide wins.**
+This guide was derived from the source code, not from the READMEs. Several README sections are outdated (see §13). **When this guide and a README disagree, this guide wins.** For wire/protocol details read `FLARE_PROTOCOL_GUIDE.md` (companion file).
 
-Evidence tags used below:
-- **[T]**: proven by the shipped template or framework source.
-- **[D]**: standard DivKit behavior, not exercised in the template. Follow DivKit docs.
-- **[?]**: not verifiable from this codebase. Avoid it or test it first.
+Evidence tags:
+- **[T]** proven by the shipped template or framework source.
+- **[D]** standard DivKit behavior, not exercised in the template. Follow DivKit docs.
+- **[?]** not verifiable from this codebase. Avoid it or test it first.
 
 ---
 
 ## 0. Ground rules for generating code
 
-1. A Flare screen is **one Elixir module + `layout/<name>.json` + (almost always) `state/<name>.json` + one router line**. Nothing else: no HTML, HEEx, LiveView, REST endpoints for UI, JS or Kotlin for ordinary screens.
+1. A Flare screen is **one Elixir module + `layout/<name>.json` + (almost always) `state/<name>.json` + one router line**. Nothing else: no HTML, HEEx, LiveView, REST endpoints for UI, JS/Kotlin/Swift for ordinary screens.
 2. The server owns state and logic. Clients only render DivKit JSON, send taps, and apply patches.
-3. Variable prefixes are a hard contract:
-   - `flare_*` is server-owned.
-   - `local_*` is client-owned.
-   - `local_flare_pending_<action>` is SDK-managed.
-4. Put dynamic action parameters in the **`action.url` query string** wrapped in `encodeUri(...)`. Never put them in `action.payload`.
-5. Use **`Flare.Directives`** (auto-imported). Never use `Flare.Commands`, `store_token`, `clear_storage`, or `push_command_to_user`. They are dead or outdated (§13).
+3. Variable prefixes are a hard contract: `flare_*` server-owned · `local_*` client-owned · `local_flare_pending_<action>` SDK-managed.
+4. Put dynamic action parameters in the **`action.url` query string** wrapped in `encodeUri(...)`. Never in `action.payload`.
+5. Use **`Flare.Directives`** (auto-imported). Never use `Flare.Commands`, `store_token`, `clear_storage`, `push_command_to_user` (dead, §13).
 6. Only use APIs listed in §3 and §15. If a function is not listed, it does not exist.
+7. **Output format (the user copy-pastes everything and tests manually; you cannot run code):**
+   - Always give **complete files**, never fragments, never "…rest unchanged".
+   - Put the file path as a heading above every code block (e.g. `lib/my_app/flare_app/screens/tasks/tasks.ex`).
+   - For edits to an existing file, give the full updated file (or, for a huge file, exact find/replace blocks with enough context to be unambiguous).
+   - End with a short "After pasting" list: what to rebuild/restart (§11).
+   - Do not invent modules, Ecto fields, or config keys. If you need a table that doesn't exist, include the migration + schema.
+8. **Layouts are identical for every user.** The layout file is static per screen name and is cached by hash (§1.1). Personalize with state variables (`flare_*`), never by generating different layout JSON per user.
+9. **Reserved join param: `_layout_hash`.** Never use that key in `navigate/3` params or in your own params. The server strips it before `topic/2`, `authorize/2`, `mount/2`.
 
 ---
 
@@ -34,47 +39,67 @@ Host Phoenix app  <app>/lib/<app>/
   flare_app/   FlareRouter, scaffold/, screens/
 Flare library  flare/lib/
   Flare               public push/broadcast/sync API
-  Flare.Application   starts ETS cache, Registry, UserSupervisor, PubSub, Presence, warms cache
-  Flare.Channel       the Phoenix.Channel for topic "flare:<screen_name>"
+  Flare.Application   ETS cache, Registry, UserSupervisor, PubSub, Presence, warms cache
+  Flare.Channel       Phoenix.Channel for topic "flare:<screen_name>"
   Flare.UserState     one GenServer per user_id (RAM cache of flare_* values)
-  Flare.Layout        ETS layout cache + envelope builders
+  Flare.Layout        ETS layout cache + layout hash + envelope builders
   Flare.Diff          flat-map diff (strips local_*)
   Flare.Presence      Phoenix.Presence for shared screens
   Flare.Serializer    JSON text frames or v1 gzip binary frames
-Clients  flare-web-client/  flare-android-client/
-  Mounts (content + persistent regions), one shared DivKit variable controller,
-  action router (flare://action | clienttask | clientplugin), native panes
+Clients  flare-web-client/  flare-android-client/  flare-ios-client/
+  Mounts (content + persistent regions), one shared DivKit variable store,
+  FlareScreenCache (hash cache), action router (flare://action | clienttask | clientplugin), native panes
 ```
 
 ### Lifecycle (exact order)
 
-1. **HTTP auth.** `POST /auth/login`, `/auth/register` or `/auth/guest` returns `{"token": "<jwt>"}`.
-2. **WebSocket** `/socket?token=<jwt>`. The host `UserSocket.connect/3` verifies the token and does `assign(socket, :user_id, id)`. No valid token means the connection is rejected (`authentication_required`, `session_expired`, `invalid_token`).
-3. **Join `flare:<screen_name>`** with optional params (always a string-keyed map). `Flare.Channel` then:
-   1. Rejects if `user_id` is nil (`authentication_required`).
-   2. Runs `Flare.UserState.ensure_started(user_id)`.
-   3. Subscribes to `"user:#{user_id}"`, `"screen:#{user_id}:#{screen}"`, and `"broadcast:#{screen}"` (or `"broadcast:#{custom}"` from `topic/2`).
-   4. Resolves the module via `router.screen_for!(screen)`.
-   5. **Authorizes** (`authorize/2`, else router `roles:`, else open). Failure returns `{"reason":"unauthorized","detail":...}` and `mount` never runs.
-   6. Restores saved assigns: `UserState.get_all |> Map.take(declared_names ++ global_keys)`.
-   7. If `topic/2` returned a custom topic, runs `Flare.Presence.track(self(), "broadcast:<custom>", user_id, %{})`.
-   8. Calls `mount(params, socket)`. `{:error, r}` rejects the join with `mount_rejected`.
-   9. Joins OK, then pushes **`init`**.
-4. **Tap.** The client pushes `event`. `Flare.Channel` calls `handle_event/3`, diffs old vs new assigns, splits global vs screen keys, and persists. It pushes **`patch`** (only if the diff or directives are non-empty) and replies `:ok`.
-5. **Terminate.** The full assigns are saved to `UserState` (only `flare_*` keys are kept).
+1. **HTTP auth.** `POST /auth/login`, `/auth/register`, `/auth/guest` → `{"token": "<jwt>"}`.
+2. **WebSocket** `/socket?token=<jwt>`. Host `UserSocket.connect/3` verifies and does `assign(socket, :user_id, id)`. No/invalid token → connection rejected (`authentication_required`, `session_expired`, `invalid_token`). A token-less connect is rejected by the template (older client comments claiming the server issues a guest token are outdated).
+3. **Join `flare:<screen_name>`** with optional params (string-keyed map; clients add `_layout_hash` when they hold a cached layout). `Flare.Channel` then:
+   1. Rejects if `user_id` nil (`authentication_required`).
+   2. Pops `_layout_hash` out of params.
+   3. `Flare.UserState.ensure_started(user_id)`.
+   4. Subscribes to `"user:#{user_id}"`, `"screen:#{user_id}:#{screen}"`, `"broadcast:#{screen}"` (or `"broadcast:#{custom}"` from `topic/2`).
+   5. Resolves module via `router.screen_for!(screen)`.
+   6. **Authorizes** (`authorize/2`, else router `roles:`, else open). Failure → `{"reason":"unauthorized","detail":...}`; `mount` never runs.
+   7. Restores saved assigns: `UserState.get_all |> Map.take(declared_names ++ global_keys)`.
+   8. If `topic/2` returned a custom topic: `Flare.Presence.track(self(), "broadcast:<custom>", user_id, %{})`.
+   9. Calls `mount(params, socket)`. `{:error, r}` → `mount_rejected`.
+   10. Join OK, then pushes **`init`** (full, or "layout cached" variant, §1.1).
+4. **Tap.** Client pushes `event`. Server runs `handle_event/3`, diffs old vs new assigns, splits global vs screen keys, persists, pushes **`patch`** (only if diff or directives non-empty) and replies `:ok`.
+5. **Terminate.** Full assigns saved to `UserState` (only `flare_*` keys kept).
 
 ### Wire frames (Phoenix v2 array `[join_ref, ref, topic, event, payload]`)
 
-| Event | Direction | Payload |
+| Event | Dir | Payload |
 |---|---|---|
-| `init` | S→C | `{"screen","state":{all assigns, stringified},"layout":{card…},"variables":[state-JSON entries],"scaffold":["bottom_bar"] (only if router declared scaffold:)}` |
-| `patch` | S→C | `{"screen","state":{changed keys},"directives":[{"type","payload"}] (optional)}` |
-| `layout_update` | S→C | `{"screen","layout","variables"}` (no `state`) |
+| `init` (full) | S→C | `{"screen","state":{ALL assigns},"layout_hash"?,"layout":{card…},"variables":[…],"scaffold"?:[…]}` |
+| `init` (cache hit) | S→C | `{"screen","state":{ALL assigns},"layout_cached":true,"layout_hash","scaffold"?:[…]}` (**no** `layout`, **no** `variables`) |
+| `patch` | S→C | `{"screen","state":{changed},"directives"?:[{"type","payload"}]}` |
+| `layout_update` | S→C | `{"screen","layout","variables","layout_hash"?}` (no `state`) |
 | `event` | C→S | `{"screen","type":"<flare_action>","payload":{…}}` |
-| join errors | S→C | `authentication_required`, `unauthorized` (+detail), `mount_rejected` (+detail) |
+| join errors | S→C | `authentication_required`, `unauthorized`(+detail), `mount_rejected`(+detail) |
 
-- With `config :flare, optimize: true`, `init`/`layout_update` for `use_cache true` screens go as **binary frames**: `[1B version=1][4B header_len BE][header JSON incl. join_ref/ref/topic/event/payload without layout/variables][4B layout_len][layout gzip][4B vars_len][vars gzip]`. Clients decode this automatically. Never hand-write it.
-- The `init` `state` contains **every** assign, unfiltered. This is why you must never assign `local_*` on the server.
+- `layout_hash` appears **only** for `use_cache true` screens. `use_cache false` screens never send a hash and always send the full payload.
+- With `optimize: true`, a *full* `init`/`layout_update` for a cached screen is a **binary gzip frame**; a cache-hit `init` is a tiny **text** frame (it has no layout to compress). Clients decode both automatically. Never hand-write frames.
+- `init.state` contains **every** assign, unfiltered, and is **never cached** by clients. This is why you never assign `local_*` on the server.
+
+### 1.1 Layout hash cache (what changed vs the old guide)
+
+- On every layout load into RAM (boot, `Flare.update_layout/2`, ETS-miss recovery) the server computes one SHA-256 over the **raw file bytes**: `sha256("v1:" <> screen <> 0 <> layout_bytes <> 0 <> state_bytes)` (state bytes `""` if no state file). Hex lowercase. Opaque to clients.
+- Clients send the hash they hold as join param `_layout_hash`. Auth, `authorize/2`, `mount/2` **always run first**. Then:
+  - hash equals server hash **and** screen is `use_cache true` → **HIT**: server omits `layout`/`variables`; client renders its cached copy + fresh `state`.
+  - otherwise → **MISS**: full payload + `layout_hash`; client stores `{hash, layout, variables}` by screen name.
+  - `use_cache false` → no hash sent, client invalidates that screen's entry on every init.
+- Client self-heal: if told `layout_cached` but its local copy is missing/mismatched, it drops the entry and **rejoins once without the hash**.
+- Client cache = RAM + disk (Web `localStorage`, Android `cacheDir/flare_screen_cache`, iOS `Caches/flare_screen_cache`). It stores **only layout + variables skeleton**, never state. Any storage failure = plain miss.
+- **What this means for you when generating code:**
+  - No code change is needed for the cache. Do not add hash logic to screens.
+  - Editing `layout/*.json` or `state/*.json` automatically changes the hash (any byte change) → clients refetch. After editing a cached screen's JSON you still need a server restart (or `Flare.update_layout/2` / `Flare.Layout.invalidate/1`) for the **server** to see the new file.
+  - Changing only Elixir code never changes the hash (correct: logic isn't cached).
+  - While iterating on a screen's JSON set `use_cache false` (no ETS, no client cache). Set `true` for production.
+  - Persistent scaffold regions are cached the same way.
+  - Cache entries survive logout (layout is not user-specific and a hit never bypasses authorization), so no cleanup is needed.
 
 ---
 
@@ -84,8 +109,9 @@ Clients  flare-web-client/  flare-android-client/
 <root>/
   flare/                    framework (don't put app code here)
   flare-android-client/     :app, :flareclient, :flareclient-extensions-builtin, :flareclient-extensions-community
+  flare-ios-client/         FlareApp/ (host app), FlareClient/ (SDK), FlareClientExtensionsBuiltin/, Package.swift, project.yml (XcodeGen)
   flare-web-client/         src/, dist/ (built output served by Phoenix)
-  create_flare_project.py   generator (prompts for name+destination; renames flare_app_template)
+  create_flare_project.py   generator
   <app_name>/
     config/config.exs
     lib/<app_name>/
@@ -98,7 +124,9 @@ Clients  flare-web-client/  flare-android-client/
         screens/<screen>/{<screen>.ex, layout/<screen>.json, state/<screen>.json}
 ```
 
-The sibling layout is load-bearing. `mix.exs` has `{:flare, path: "../flare"}`, and `endpoint.ex`/`page_controller.ex` use `Path.expand("../../../../flare-web-client/dist", __DIR__)`.
+The sibling layout is load-bearing: `mix.exs` has `{:flare, path: "../flare"}`; `endpoint.ex`/`page_controller.ex` use `Path.expand("../../../../flare-web-client/dist", __DIR__)`.
+
+**Generator gap:** `create_flare_project.py` `STATIC_COPY_ITEMS` does **not** include `flare-ios-client`. Add `"flare-ios-client"` (and optionally `"Flare_Client_Local_Engine_Protocol.md"`, `"FLARE_LLM_GUIDE.md"`, `"FLARE_PROTOCOL_GUIDE.md"`) to that list if you want generated projects to contain them.
 
 **Naming invariants**
 - Router name `"x"` ⇄ `layout/x.json` ⇄ `state/x.json` (identical strings).
@@ -109,9 +137,9 @@ The sibling layout is load-bearing. `mix.exs` has `{:flare, path: "../flare"}`, 
 cd flare-web-client && npm install && npm run build     # rebuild after ANY src/ change
 cd <app_name> && mix deps.get && mix ecto.create && mix ecto.migrate && mix phx.server
 ```
-- The template sets `code_reloader: false` in dev, so **restart the server after editing `.ex` files**.
-- JSON changes are picked up per `use_cache` (§3.1).
-- Add your own migrations under `priv/repo/migrations/`.
+- Template sets `code_reloader: false` in dev → **restart the server after editing `.ex` files**.
+- JSON changes: per `use_cache` (§3.1).
+- iOS: SwiftPM + XcodeGen (`xcodegen generate`), built in CI by `.github/workflows/build-ios.yml` (macOS runner, simulator build, artifact `FlareApp.zip`). Local builds need a Mac.
 
 ---
 
@@ -128,19 +156,19 @@ defmodule MyApp.FlareApp.Screens.Example do
   use_cache false             # optional; default true
 
   @impl true
-  def mount(params, socket), do: {:ok, assign(socket, flare_title: "Hi")}   # REQUIRED (no default)
+  def mount(params, socket), do: {:ok, assign(socket, flare_title: "Hi")}   # REQUIRED
 
   @impl true
-  def handle_event("do_it", payload, socket), do: {:noreply, socket}        # optional
+  def handle_event("do_it", payload, socket), do: {:noreply, socket}
 
   @impl true
-  def handle_info(_msg, socket), do: {:noreply, socket}                     # optional
+  def handle_info(_msg, socket), do: {:noreply, socket}
 
   @impl true
-  def authorize(_user_id, _params), do: :ok                                 # optional
+  def authorize(_user_id, _params), do: :ok
 
   @impl true
-  def topic(_user_id, _params), do: :default                                # optional
+  def topic(_user_id, _params), do: :default
 end
 ```
 
@@ -152,21 +180,21 @@ end
 | `authorize/2` | `:ok` \| `{:error, reason}` | `:ok` |
 | `topic/2` | `String.t()` \| `:default` | `:default` |
 
-**Semantics you must respect**
-- `params` and `payload` are **string-keyed** maps. Every URL query value is a **string**, even numbers and booleans. Trim and parse in Elixir.
+**Semantics**
+- `params`/`payload` are **string-keyed** maps. Every URL query value is a **string**. Trim and parse in Elixir.
 - `socket.user_id` is always non-nil.
 - `handle_event` payload **includes** `"flare_action" => "<name>"` plus all query params.
-- If a callback raises, `Flare.Lifecycle` re-raises and the channel process crashes. The client rejoins. Pattern-match defensively and add catch-all clauses.
-- A `handle_event` return that is neither `{:noreply,_}` nor `{:error,_}` crashes the channel. `handle_info` must return exactly `{:noreply, socket}`.
-- **Directives added in `mount/2` are NOT sent.** `init` does not serialize `socket.directives`. Use directives from `handle_event`, `handle_info`, or `Flare.push_directive_to_client/4`.
-- `mount` runs inside the channel process, so `Process.send_after(self(), :tick, 5000)` works. Use delays > 0. A message queued before `{:push_init}` would be processed before `init`.
-- `topic/2` is called at join; returning a string enables shared-screen broadcast and Presence (§8).
+- A raising callback crashes the channel (client rejoins). Add catch-all clauses.
+- A `handle_event` return other than `{:noreply,_}`/`{:error,_}` crashes the channel. `handle_info` must return exactly `{:noreply, socket}`.
+- **Directives added in `mount/2` are NOT sent** (`init` doesn't serialize them). Use `handle_event`, `handle_info`, or `Flare.push_directive_to_client/4`.
+- `mount` runs inside the channel process: `Process.send_after(self(), :tick, 5000)` works (use delay > 0).
+- A malformed `event` payload (missing screen/type/payload) is logged and gets **no reply** → client lock releases only after the push timeout (10 s).
 
 **`use_cache`**
-- `true` (default): layout and state JSON are read once at boot into ETS (pre-gzipped when `optimize: true`). Edits need a restart, `Flare.update_layout/2` (per connected user), or `Flare.Layout.invalidate/1`.
-- `false`: read from disk on every join, no ETS, no compression. Use while iterating on JSON, and set `true` for production.
-- A missing `layout/<name>.json` raises at boot (cached screens) or at first join (uncached). `state/<name>.json` is optional.
-- Every registered screen, including scaffold regions, is loaded at boot when cached.
+- `true` (default): JSON read once at boot into ETS (pre-gzipped when `optimize: true`), hash computed. Edits need restart / `Flare.update_layout/2` / `Flare.Layout.invalidate/1`.
+- `false`: read from disk each join, no ETS, no compression, no hash.
+- Missing `layout/<name>.json` raises at boot (cached) or first join (uncached). `state/<name>.json` optional.
+- All cached screens incl. scaffold regions load at boot.
 
 ### 3.2 `Flare.Socket`
 
@@ -174,19 +202,19 @@ end
 %Flare.Socket{user_id, screen_module, screen_name, assigns: %{}, directives: []}
 ```
 - `assign(socket, :flare_x, v)`: key **must be an atom**.
-- `assign(socket, flare_x: 1, flare_y: "a")`: argument **must be a keyword list**. Passing a map raises `FunctionClauseError`. Use `Map.to_list/1` if you have a map.
-- Both return a new socket. Chain with `|>`.
+- `assign(socket, flare_x: 1, flare_y: "a")`: **keyword list only**; a map raises `FunctionClauseError` (use `Map.to_list/1`).
+- Both return a new socket.
 
-### 3.3 `Flare.Directives` (server→client instructions, chainable, return socket)
+### 3.3 `Flare.Directives` (server→client, chainable)
 
 | Function | Client effect |
 |---|---|
-| `navigate(socket, screen, params \\ %{})` | Content mount leaves its channel and joins `flare:<screen>` with `params`. Always targets **content**, even when called from `bottom_bar`. |
-| `show_alert(socket, title, message, button \\ "OK")` | Native dialog. Web `alert(title\n\nmessage)` ignores `button`. |
-| `store_login_token(socket, token)` | Persists the token (`localStorage` / `SharedPreferences`). Android rebuilds the socket only if no token was stored before. |
-| `clear_login_token(socket)` | Clears the token and returns to login (web reloads `/`, Android `finish()`). Logout. |
-| `haptic(socket, style \\ :success)` | `:success :warning :error :light :medium :heavy`. The web directive vibrates 50ms regardless of style. |
-| `hide_scaffold(socket, region)` / `show_scaffold(socket, region)` | Transient region toggle, e.g. `:bottom_bar`. See §12 caveat #1. |
+| `navigate(socket, screen, params \\ %{})` | Content mount leaves its channel, joins `flare:<screen>` with `params`. Always targets **content**, even from `bottom_bar`. |
+| `show_alert(socket, title, message, button \\ "OK")` | Native dialog. Web `alert()` ignores `button`. |
+| `store_login_token(socket, token)` | Persists token. Android/iOS rebuild the socket only if no token was stored before. |
+| `clear_login_token(socket)` | Clears token, returns to login (Web reload `/`, Android `finish()`, iOS dismiss). Logout. |
+| `haptic(socket, style \\ :success)` | `:success :warning :error :light :medium :heavy`. Web directive vibrates 50 ms regardless of style. |
+| `hide_scaffold(socket, region)` / `show_scaffold(socket, region)` | Transient toggle, e.g. `:bottom_bar`. See §12 #1. |
 
 Directives run **after** state is applied, in order, inside `patch`.
 
@@ -198,40 +226,39 @@ defmodule MyApp.FlareApp.FlareRouter do
 
   screen "home",       MyApp.FlareApp.Screens.Home,       scaffold: [:bottom_bar]
   screen "onboarding", MyApp.FlareApp.Screens.Onboarding, scaffold: []
-  screen "modalish",   MyApp.FlareApp.Screens.Modalish                      # nil → leave scaffold untouched
+  screen "modalish",   MyApp.FlareApp.Screens.Modalish                      # nil → untouched
   screen "admin",      MyApp.FlareApp.Screens.Admin,      roles: ["admin"]
 
   screen "bottom_bar", MyApp.FlareApp.Scaffold.BottomBar, region: :bottom_bar
 end
 ```
-and in config: `config :flare, router: MyApp.FlareApp.FlareRouter`.
+`config :flare, router: MyApp.FlareApp.FlareRouter`.
 
-- `scaffold:` is sent in `init` as a string list, only for screens that declare it. `nil` = client leaves visibility alone; `[]` = hide all scaffold regions.
-- `roles:` needs `config :flare, role_resolver: {Mod, :fun, 1}`. The check is `resolved_role in roles`, so match the resolver's return type exactly. The template's `User.get_role/1` returns **strings** (`"user"`, `"guest"`, `"admin"`). Missing resolver means access is denied (fail-closed).
-- `region:` is just metadata. A region is "real" only if the **client** mounts it (§9).
+- `scaffold:` sent in `init` as string list only if declared. `nil` = leave visibility alone; `[]` = hide all scaffold regions.
+- `roles:` needs `config :flare, role_resolver: {Mod, :fun, 1}`; check is `resolved_role in roles` → match types exactly (template `User.get_role/1` returns **strings**). Missing resolver → denied (fail-closed).
+- `region:` is metadata only; a region is real only if the **client** mounts it (§9).
 - Joining an unregistered screen crashes the join. Register every screen.
 
-### 3.5 `Flare` public API (callable from anywhere)
+### 3.5 `Flare` public API
 
-| Function | Scope / behavior |
+| Function | Behavior |
 |---|---|
-| `cross_device_update(socket, changes_map, target \\ :same_screen)` → **socket** | Assigns `changes` on `socket` **and** pushes to this same user's *other* channels (excludes `self()`). `target`: `:same_screen`; `"screen"`; `["a","b"]`; `:auto` = every screen of this user that **declares the key in its own `state/<screen>.json`** (global_keys alone don't count). Call it before `{:noreply, socket}`. |
-| `sync_user_state(user_id, map)` → diff map | Updates `UserState`, broadcasts to all of that user's open channels (including the caller's). |
-| `sync_user_state(user_id, fun/1)` → diff map | `fun.(current_data) -> changes_map`, atomic in the GenServer. Keep it pure and fast (no DB). |
+| `cross_device_update(socket, changes_map, target \\ :same_screen)` → **socket** | Assigns on `socket` and pushes to this user's *other* channels (excludes `self()`). `target`: `:same_screen`; `"screen"`; `["a","b"]`; `:auto` = every screen of this user that **declares the key in its own `state/<screen>.json`** (global_keys alone don't count). Call before `{:noreply, socket}`. |
+| `sync_user_state(user_id, map)` → diff | Updates `UserState`, broadcasts to all of that user's open channels (incl. caller's). |
+| `sync_user_state(user_id, fun/1)` → diff | `fun.(current_data) -> changes_map`, atomic inside the GenServer. Pure, fast, no DB. |
 | `push_to_user(user_id, screen, changes_map)` | `patch` to that user's open `screen` (no-op if closed). |
-| `push_directive_to_client(user_id, screen, type_str, payload \\ %{})` | One directive (`"navigate"`, `"show_alert"`, …) to that screen. |
-| `update_layout(user_id, screen)` | Re-reads JSON from disk, refreshes ETS if cached, pushes `layout_update`. |
-| `broadcast_to_screen(screen, changes_map)` | All users on the default topic `broadcast:<screen>`. |
+| `push_directive_to_client(user_id, screen, type_str, payload \\ %{})` | One directive to that screen. |
+| `update_layout(user_id, screen)` | Re-reads JSON from disk, refreshes ETS (+new hash) if cached, pushes `layout_update`. |
+| `broadcast_to_screen(screen, changes_map)` | All users on default topic `broadcast:<screen>`. |
 | `broadcast_to_topic(topic, changes_map)` | All users whose `topic/2` returned `topic`. |
 
-Return types matter: `cross_device_update` returns a socket; `sync_user_state`, `push_*` and `broadcast_*` do not.
+Return types: `cross_device_update` returns a socket; the rest don't.
 
 ### 3.6 Other modules
-
-- `Flare.UserState`: `ensure_started/1`, `update/2`, `update_with/2`, `save/2` (keeps only `flare_*`, nil removes), `get_all/1`, `invalidate/2`, `stop/1` (call at logout if desired). Idle timeout default 300 000 ms (`config :flare, user_state_timeout:`).
+- `Flare.UserState`: `ensure_started/1`, `update/2`, `update_with/2`, `save/2` (keeps only `flare_*`, nil removes), `get_all/1`, `invalidate/2`, `stop/1`. Idle timeout default 300 000 ms (`config :flare, user_state_timeout:`).
 - `Flare.Layout`: `init_cache/0`, `warm_cache/1`, `invalidate/1`, `declared_variable_names/2`.
 - `Flare.Diff`: `compute/2`, `empty?/1`, `split/2`.
-- `Flare.Presence`: standard `Phoenix.Presence` (`list/1`, …).
+- `Flare.Presence`: standard `Phoenix.Presence`.
 
 ### 3.7 Config
 
@@ -240,9 +267,9 @@ config :flare,
   router: MyApp.FlareApp.FlareRouter,                       # required
   global_keys: [:flare_active_tab, :flare_overlay_visible], # atoms
   role_resolver: {MyApp.Core.Accounts.User, :get_role, 1},
-  enable_logging: true,                                     # errors always log
+  enable_logging: true,
   user_state_timeout: 600_000,
-  optimize: true                                            # binary gzip frames
+  optimize: true
 ```
 Endpoint:
 ```elixir
@@ -250,6 +277,8 @@ socket "/socket", MyApp.Http.UserSocket,
   websocket: [compress: true, serializer: [{Flare.Serializer, "~> 2.0.0"}]],
   longpoll: false
 ```
+`flare/mix.exs` needs `extra_applications: [:logger, :crypto]` (hash uses `:crypto`) — already set.
+
 UserSocket:
 ```elixir
 channel "flare:*", Flare.Channel
@@ -271,18 +300,13 @@ def id(_), do: nil
 
 | Prefix | Owner | Behavior |
 |---|---|---|
-| `flare_x` | Server | `assign` it. Diffed after every `handle_event`/`handle_info`. Cached in `UserState`. Restored on later joins **only if** declared in that screen's `state/*.json` or listed in `global_keys`. |
-| `local_x` | Client | Declared in `state/*.json`. Never diffed or persisted. **Never `assign` on the server**: `Diff` strips it from patches, but `init.state` is unfiltered and would overwrite the client value. |
-| `local_flare_pending_<action>` | SDK | `true` from tap until ACK/patch, then `false`. Use it for loading UI. |
+| `flare_x` | Server | `assign` it. Diffed after every `handle_event`/`handle_info`. Cached in `UserState`. Restored on later joins **only if** declared in that screen's `state/*.json` or in `global_keys`. |
+| `local_x` | Client | Declared in `state/*.json`. Never diffed/persisted. **Never `assign` on the server** (`Diff` strips it from patches, but `init.state` is unfiltered and would overwrite the client value). |
+| `local_flare_pending_<action>` | SDK | `true` from tap until ACK/patch, then `false`. Use for loading UI. |
 
-**Client persistence of `local_*`.** The first declaration wins and the value survives navigation for the whole client session. Later screens' defaults for the same name are skipped. This includes typed input text. Reuse names deliberately, and use unique names per screen when you want a fresh default.
+**`local_*` persistence:** first declaration wins for the whole client session; later screens' defaults for the same name are skipped (incl. typed input text). Use unique names per screen when you want a fresh default.
 
-**Pre-registered by the client:**
-- `local_dark_mode` (persisted).
-- `local_drawer_open` and `local_end_drawer_open` (created on first open/close).
-- `local_connection_lost_icon/title/message` and `local_screen_error_message` (built-in error screens).
-
-You may use `local_dark_mode` in any layout without declaring it. Declaring it is harmless.
+**Pre-registered by clients:** `local_dark_mode` (persisted), `local_drawer_open`, `local_end_drawer_open` (on first open/close), `local_connection_lost_icon/title/message`, `local_screen_error_message`. Using `local_dark_mode` without declaring is fine.
 
 ### 4.2 `state/<screen>.json`
 
@@ -301,32 +325,28 @@ You may use `local_dark_mode` in any layout without declaring it. Declaring it i
   ]
 }
 ```
-Types are exactly `string | integer | number | boolean | array | dict`. Each entry needs `name`.
+Types: `string | integer | number | boolean | array | dict`.
 
 **Mandatory declarations**
-1. Every `flare_*` the screen uses, so it is restored on revisit and the client knows its type. **Arrays and dicts are mandatory**: the Web client silently skips undeclared arrays/objects.
-2. Every `local_*` bound by the layout (inputs' `text_variable`, toggles, plugin `result_var`).
-3. Every `local_flare_pending_<action>` the layout *reads*, when actions use the URL form (`flare://action?flare_action=…`). Android auto-registers pending vars only by scanning for a JSON key named `"flare_action"`, not inside URL strings. Web scans both. Declaring is always safe.
+1. Every `flare_*` the screen uses (restore on revisit + type). **Arrays/dicts are mandatory** (Web silently skips undeclared arrays/objects).
+2. Every `local_*` bound by the layout (input `text_variable`, toggles, plugin `result_var`).
+3. Every `local_flare_pending_<action>` the layout *reads*, when actions use the URL form. Android auto-registers pending vars only by scanning for a JSON key named `"flare_action"`, not inside URL strings. Web and iOS scan both. Declaring is always safe.
 
-Undeclared **primitive** `flare_*` values arrive in `init.state` and are type-inferred (the template's bottom bar relies on this). Still declare them.
+This file is part of the layout hash: changing it refreshes client caches (§1.1).
 
 ### 4.3 Serialization rules for assigned values
-
-- Values must be Jason-encodable: strings, numbers, booleans, lists, maps, atoms (become strings). **Never assign Ecto structs or tuples.** `DateTime`/`Date` encode, but format them to strings yourself (template: `Calendar.strftime`).
-- Build list items as **string-keyed maps with non-nil primitives** (`nil → ""` / `0` / `false`).
-- **Never assign `nil`** (also see the next rule). It is sent as `null` at `init`, which breaks on both clients.
-- **Never delete a key or assign `nil` to "clear" UI.** Patches with `null` are ignored by both clients. Assign `""`, `0`, `false`, `[]`, or `%{}`.
-- For `number` variables send floats (`5.0`). Android infers variable type from the JSON number and an integer could replace a double variable.
-- Flare does flat-key diffing only. Changing one list element resends the whole list. Paginate large lists server-side (`flare_page`, `flare_has_more`).
-- Global-key changes reach the originating screen via a second `patch` (the `{:state_update}` broadcast), not in the event's own patch.
+- Jason-encodable only: strings, numbers, booleans, lists, maps, atoms. **No Ecto structs, no tuples.** Format dates to strings yourself.
+- List items: **string-keyed maps with non-nil primitives** (`nil → ""`/`0`/`false`).
+- **Never assign `nil`**, and never "clear" by deleting a key. `null` patches are ignored by all clients. Assign `""`, `0`, `false`, `[]`, `%{}`.
+- `number` variables: send floats (`5.0`) (Android infers type from JSON number).
+- Flat-key diffing only: changing one list element resends the whole list. Paginate big lists server-side.
+- Global-key changes reach the originating screen via a second `patch` (the `{:state_update}` broadcast).
 
 ### 4.4 `global_keys`
-
-A key listed there is, when changed on any screen, saved via `UserState.update` and broadcast to **all** open channels of that user (other screens, scaffold regions). Template: `:flare_active_tab`, so the bottom bar highlight follows content screens. Everything not global is screen-local (saved with `save/2`, patched only to its own channel).
+A key listed there is saved via `UserState.update` and broadcast to **all** open channels of that user. Template: `:flare_active_tab`. Everything else is screen-local (`save/2`, patched only to its own channel).
 
 ### 4.5 `"exported": true`
-
-The variable's updates are mirrored one-way into the read-only `FlareExportedVariables` (Web: `window.FlareExportedVariables.get/subscribe/unsubscribe`; Android: `dev.flareframework.client.flare.export.FlareExportedVariables`) for native code outside DivKit. Native code cannot write back. The mirror updates on variable updates, not necessarily at first registration.
+One-way, read-only mirror to `FlareExportedVariables` (Web `window.FlareExportedVariables`; Android `dev.flareframework.client.flare.export.FlareExportedVariables`; iOS `FlareExportedVariables`) for native code outside DivKit. Updates on variable updates, not necessarily at first registration.
 
 ---
 
@@ -346,26 +366,22 @@ The variable's updates are mirrored one-way into the read-only `FlareExportedVar
   "templates": {}
 }
 ```
-
-**Parsing is strict on Android.** `ParsingErrorLogger.ASSERT` means an invalid property or enum throws, and the user sees the screen-error fallback. Keep JSON valid.
-
-**Do not use DivKit `templates`.** Android's factory parses only `card` and ignores `templates`. Keep `"templates": {}` and inline everything.
+- **Strict parsing on Android** (`ParsingErrorLogger.ASSERT`): invalid property/enum throws → screen-error fallback.
+- **Do not use DivKit `templates`** (Android factory ignores them). Keep `"templates": {}` and inline everything.
 
 ### 5.2 Conventions
-
-- Expressions are `@{…}` and use **single quotes** inside (JSON owns the double quotes).
+- Expressions `@{…}` use **single quotes** inside.
 - `visibility`: `'visible' | 'invisible' | 'gone'`.
-- Sizes: `{"type":"match_parent"}`, `{"type":"wrap_content"}`, `{"type":"fixed","value":N}`. Defaults (width match_parent, height wrap_content) are used throughout the template, so explicit sizes are optional [T]. Explicit sizes are recommended for `gallery`, `input`, and weighted children.
-- `weight: 1` needs the child to be `match_parent` along the parent's orientation axis (template: `"width":{"type":"match_parent"},"weight":1` in horizontal rows).
-- Colors: `#RRGGBB` or `#AARRGGBB`. `font_weight`: `regular|medium|bold` (template). Spacing: `paddings`/`margins` with `left/right/top/bottom`. `border`: `{"corner_radius":N,"stroke":{"color","width"}}`.
-- Every `action` needs a `log_id` (static string; it is not an expression). Template log_ids like `btn_plus` are fine.
-- Content that sits under the status bar or the Flare "island" needs top padding (~48–56). The template uses `"paddings":{"top":56,...}`. The template bottom bar is a fixed 64 high.
-- Template-proven elements [T]: `container`, `text`, tap `action` on text/container, `visibility`/`text_color`/`background`/`alpha` expressions, nested ternaries. Standard DivKit [D]: `input`, `gallery`, `image`, `item_builder`, `pager`, `tabs`, `state`, `custom`, `slider`, `switch`.
-- Text interpolation of non-strings works: `"Clicked @{flare_clicks} times"` [T].
-- For empty states, have the server send a count or boolean (`flare_has_items`) and bind `visibility` to it. `len(array)` exists in DivKit but is not exercised here [?].
+- Sizes: `{"type":"match_parent"}`, `{"type":"wrap_content"}`, `{"type":"fixed","value":N}`. Explicit sizes recommended for `gallery`, `input`, weighted children.
+- `weight: 1` needs the child `match_parent` along the parent's axis.
+- Colors `#RRGGBB`/`#AARRGGBB`. `font_weight`: `regular|medium|bold`. `border`: `{"corner_radius":N,"stroke":{"color","width"}}`.
+- Every `action` needs a static `log_id`.
+- Top padding ~56 for content under the status bar / island. Template bottom bar fixed 64 high.
+- Template-proven [T]: `container`, `text`, tap `action`, `visibility`/`text_color`/`background`/`alpha` expressions, nested ternaries. Standard DivKit [D]: `input`, `gallery`, `image`, `item_builder`, `pager`, `tabs`, `state`, `custom`, `slider`, `switch`.
+- `"Clicked @{flare_clicks} times"` interpolation works [T].
+- Empty states: server sends a count/boolean (`flare_has_items`), bind `visibility` to it.
 
 ### 5.3 Inputs [D]
-
 ```json
 { "type": "input", "text_variable": "local_title", "hint_text": "Title",
   "hint_color": "#8A8A9E", "keyboard_type": "single_line_text", "font_size": 15,
@@ -375,7 +391,7 @@ The variable's updates are mirrored one-way into the read-only `FlareExportedVar
   "background": [{"type":"solid","color":"@{local_dark_mode ? '#1C1C2E' : '#FFFFFF'}"}],
   "border": {"corner_radius":12} }
 ```
-`local_title` must be declared (string). `keyboard_type` ∈ `single_line_text, multi_line_text, phone, number, email, uri, password`. Flare cannot reset a `local_` value from the server (§4.1). Clearing an input after submit needs a DivKit-side mechanism [?].
+`local_title` must be declared. Flare can't reset a `local_` value from the server.
 
 ### 5.4 Actions: three families (routed by URL **host**)
 
@@ -385,58 +401,59 @@ The variable's updates are mirrored one-way into the read-only `FlareExportedVar
 | `flare://clienttask?task=ID&k=v` | Sync on-device task | no | none |
 | `flare://clientplugin?plugin=ID&result_var=VAR&…` | Async native capability | no (opt-in) | dict in `VAR` |
 
-Unknown `flare://` hosts are ignored.
+Unknown `flare://` hosts ignored.
 
 **A. `flare://action`**
 ```json
 "action": { "log_id": "btn_save",
   "url": "flare://action?flare_action=save_profile&name=@{encodeUri(local_name)}&id=@{encodeUri(getStringFromDict(item,'id'))}" }
 ```
-- DivKit resolves `@{…}` inside `url` (including functions and `item_builder` scope) before the SDK parses it. Query values are percent-decoded by the client. Always `encodeUri` free text.
-- Server: `def handle_event("save_profile", %{"name" => name, "id" => id}, socket)`.
-- Payload form (`"payload":{"flare_action":"x","k":"@{local_k}"}`) is legacy: only top-level string `@{var}` is resolved, with no functions or loop scope. Don't generate it.
-- **Local-only intercepts** (never hit the server, no pending lock): `toggle_dark_mode`, `open_drawer`, `close_drawer`, `open_end_drawer`, `close_end_drawer`. They set `local_dark_mode` (persisted), `local_drawer_open`, `local_end_drawer_open`.
-- A tap whose action is already in flight is ignored (double-tap guard).
-- Prefer action names unique across regions. The Web guard reads the *global* pending variable, so the same name in two mounts blocks each other there.
-- Missing `flare_action` means the tap is ignored with a warning.
+- DivKit resolves `@{…}` in `url` (incl. functions and `item_builder` scope) before the SDK parses it; query values are percent-decoded. Always `encodeUri` free text.
+- `handle_event("save_profile", %{"name" => name, "id" => id}, socket)`.
+- Payload form is legacy (not supported at all on iOS). Don't generate it.
+- **Local-only intercepts** (no server, no pending lock): `toggle_dark_mode`, `open_drawer`, `close_drawer`, `open_end_drawer`, `close_end_drawer`.
+- A tap whose action is in flight is ignored (double-tap guard).
+- Use action names unique across regions (Web guard is global per action name).
+- Missing `flare_action` → tap ignored.
 
-**B. `flare://clienttask`**: built-in IDs (registered on both platforms):
+**B. `flare://clienttask`** built-ins (all three platforms):
 
 | `task` | params |
 |---|---|
 | `open_browser` | `url` (http/https only) |
 | `force_logout` | – |
 | `haptic` | `style` |
-| `show_alert` | `title`, `message`, `button` (Android) |
+| `show_alert` | `title`, `message`, `button` (Android/iOS) |
 | `show_scaffold` / `hide_scaffold` | `region` |
 | `retry_connection` | – |
 
 ```json
 "action": {"log_id":"b","url":"flare://clienttask?task=open_browser&url=@{encodeUri('https://example.com')}"}
 ```
-Unknown task shows an "Action unavailable" toast.
+Unknown task → "Action unavailable" toast/alert.
 
 **C. `flare://clientplugin`**
 ```json
 "action": {
   "log_id": "btn_pick",
-  "url": "flare://clientplugin?plugin=file_pick&result_var=local_pick&on_success=picked&on_error=pick_failed&on_cancel=pick_cancelled&timeout_ms=30000&folder=@{encodeUri(local_folder)}",
-  "payload": { "params": { "accept": "image/*" }, "expect_fields": ["file_url","name"] }
+  "url": "flare://clientplugin?plugin=file_pick&result_var=local_pick&on_success=picked&on_error=pick_failed&on_cancel=pick_cancelled&timeout_ms=30000&folder=@{encodeUri(local_folder)}&expect_fields=file_url,name",
+  "payload": { "params": {}, "expect_fields": ["file_url","name"] }
 }
 ```
-- `plugin` and `result_var` are required. `on_*` and `timeout_ms` (default 30000) are optional.
-- **Input.** Dynamic values go in URL query params (every non-reserved key becomes a plugin param). `payload.params` is **static only** (never expression-resolved). Reserved URL keys: `plugin, result_var, on_success, on_error, on_cancel, timeout_ms`.
-- **Output.** The result is written as a dict to `result_var`: `{"status":"ok|error|cancelled|unavailable","data":{…}|null,"error":{"code","message"}|null}`. `expect_fields` is a shallow key allowlist on `data` for `ok`.
-- **Error codes (frozen):** `PERMISSION_DENIED, USER_CANCELLED, UNAVAILABLE, TIMEOUT, INVALID_INPUT, SESSION_EXPIRED, UNKNOWN`. Unregistered plugin means `unavailable`. Timeout means `error/TIMEOUT`.
-- `on_success` etc. fire an ordinary `flare://action` with **only** `flare_action` in the payload. **The plugin data is not sent to the server.** To send it, bind the data into a separate tap URL.
-- Declare `result_var` as `dict` with a full-shape default to avoid missing-key errors before the first result:
-  `{"name":"local_pick","type":"dict","value":{"status":"idle","data":{"name":""},"error":{"code":"","message":""}}}`.
-  Read with `getStringFromDict(local_pick,'status')` and `getStringFromDict(getDictFromDict(local_pick,'data'),'name')`. The Flare protocol doc also uses dot access (`local_pick.status`) [?], so prefer the getters.
-- The result is dropped silently if the originating mount is gone.
+- `plugin`, `result_var` required. `on_*`, `timeout_ms` (default 30000) optional.
+- **Cross-platform input rule (new, derived from the three action handlers):**
+  - **Plugin params: put every param in URL query params.** Android/Web merge `payload.params` too, but **iOS ignores `payload` entirely**. `payload.params` is static-only anyway.
+  - **`expect_fields`:** Android and Web read it **only from `payload.expect_fields` (array)**; iOS reads it **only from the URL `expect_fields=a,b` (comma list)**. To work everywhere, supply **both** (as above). On Android/Web the URL copy is harmlessly passed to the plugin as an ordinary param.
+- Reserved URL keys (not passed to the plugin as params): `plugin, result_var, on_success, on_error, on_cancel, timeout_ms` (iOS additionally reserves `expect_fields`).
+- **Output:** dict written to `result_var`: `{"status":"ok|error|cancelled|unavailable","data":{…}|null,"error":{"code","message"}|null}`. `expect_fields` = shallow key allowlist on `data` for `ok`.
+- Error codes (frozen): `PERMISSION_DENIED, USER_CANCELLED, UNAVAILABLE, TIMEOUT, INVALID_INPUT, SESSION_EXPIRED, UNKNOWN`.
+- `on_success` etc. fire an ordinary `flare://action` carrying **only** `flare_action`. **Plugin data is not sent to the server.** To send it, bind it into a separate tap URL.
+- Declare `result_var` as `dict` with a full-shape default:
+  `{"name":"local_pick","type":"dict","value":{"status":"idle","data":{"name":""},"error":{"code":"","message":""}}}`
+  Read with `getStringFromDict(local_pick,'status')`, `getStringFromDict(getDictFromDict(local_pick,'data'),'name')`.
+- Result dropped silently if the originating mount is gone.
 
 ### 5.5 Dynamic lists: `item_builder`
-
-Never hardcode repeated rows. Use `item_builder` on a `container` (inline) or `gallery` (scrolls).
 
 ```json
 { "type": "gallery", "orientation": "vertical",
@@ -458,50 +475,36 @@ Never hardcode repeated rows. Use `item_builder` on a `container` (inline) or `g
     ]
   } }
 ```
-1. Declare the array: `{"name":"flare_tasks","type":"array","value":[]}` (mandatory).
-2. Assign a list of **string-keyed maps** with non-nil primitives.
-3. Read fields with `getStringFromDict(el,'k')`, `getIntegerFromDict`, `getNumberFromDict`, `getBooleanFromDict`, `getDictFromDict`, `getArrayFromDict`. **No dot syntax** (`@{task.title}`) inside loops. Avoid `getOpt…` variants, whose argument order is unverified [?]. Guarantee keys server-side instead.
-4. The element name defaults to `it` if `data_element_name` is omitted. Always set it. `@{index}` is the 0-based index [D].
-5. Prototypes are tried in order. The first whose `selector` is true is used. Omit `selector` on the last as the fallback.
-6. **Loop actions must carry data in `action.url`** with `encodeUri`. `payload` cannot see loop variables.
-7. Pending vars are per action *name*, not per row. All rows with the same action dim together while one is in flight (also a double-tap guard).
+1. Declare the array (mandatory). 2. Assign a list of string-keyed maps, non-nil primitives. 3. Read fields with `getStringFromDict/getIntegerFromDict/getNumberFromDict/getBooleanFromDict/getDictFromDict/getArrayFromDict` (no dot syntax in loops; avoid `getOpt…`). 4. Always set `data_element_name`. 5. Prototypes tried in order; first true `selector` wins; omit selector on the last. 6. Loop actions carry data in `action.url` with `encodeUri`. 7. Pending vars are per action name, not per row.
 
 ### 5.6 Pending-state UI
-
 ```json
 "alpha": "@{local_flare_pending_save ? 0.5 : 1.0}",
 "text":  "@{local_flare_pending_save ? 'Saving...' : 'Save'}"
 ```
-(+ declare `local_flare_pending_save` boolean in state JSON for Android).
+(+ declare `local_flare_pending_save` boolean.)
 
 ### 5.7 Native panes: `custom`
-
 ```json
 { "type":"custom", "custom_type":"placeholder_pane", "id":"p1",
   "height":{"type":"fixed","value":160}, "custom_props":{"title":"Hello"} }
 ```
-Built-in: `placeholder_pane` (`title`). Keep `custom_props` flat and primitive. On Web they become HTML attributes (strings: coerce yourself). Nested `items` inside `custom` are ignored on Android.
+Built-in: `placeholder_pane` (`title`). Keep `custom_props` flat and primitive (Web: HTML attributes → strings). Nested `items` ignored on Android.
 
 ---
 
 ## 6. Authentication and authorization
-
-- **Flare never issues tokens.** The host app does (template: `AuthController` + Joken JWT in `AuthToken`). Template details:
-  - Login and register tokens last 86 400 s.
-  - Guests get `"guest_" <> 16 hex` and a 2 592 000 s token. Guests have **no** `users` row, but they own data keyed by string (e.g. `counters.owner_id`).
-  - `POST /auth/login {email,password}`; `/auth/register {email,password,first_name,last_name}`; `/auth/guest {}`. Errors return `{"error": msg}`.
-- Tokens are signed, not encrypted, and not revocable. Clearing the client token does not invalidate a copy.
-- **Authorization priority** (runs before `mount`):
-  1. A screen-defined `authorize/2` (router `roles:` is then ignored).
-  2. Router `roles:` via `role_resolver`.
-  3. Open to any authenticated user, guests included.
-- To block guests: `def authorize("guest_" <> _, _), do: {:error, :guests_not_allowed}` plus `def authorize(_, _), do: :ok`.
+- **Flare never issues tokens.** Template: `AuthController` + Joken HS256 JWT (`AuthToken`; claims `sub`, `exp` + Joken defaults). Login/register 86 400 s; guests `"guest_" <> 16 hex`, 2 592 000 s, **no** `users` row (but can own data keyed by string).
+- `POST /auth/login {email,password}`; `/auth/register {email,password,first_name,last_name}`; `/auth/guest {}`. Errors `{"error": msg}`.
+- Tokens are signed, not encrypted, not revocable.
+- **Authorization priority** (before `mount`): 1) screen `authorize/2` (router `roles:` ignored) 2) router `roles:` via `role_resolver` 3) open to any authenticated user (guests included).
+- Block guests: `def authorize("guest_" <> _, _), do: {:error, :guests_not_allowed}` + `def authorize(_, _), do: :ok`.
 
 ---
 
 ## 7. State flow patterns
 
-**DB-backed event (template Counter pattern)**
+**DB-backed event (template Counter)**
 ```elixir
 def mount(_p, socket) do
   {:ok, c} = CounterRecord.get_or_create_for_owner(socket.user_id)
@@ -511,7 +514,7 @@ end
 def handle_event("increment", _payload, socket) do
   {:ok, c} = CounterRecord.get_or_create_for_owner(socket.user_id)
   {:ok, u} = CounterRecord.increment(c)
-  {:noreply, load_counter(socket, u, :auto)}   # also updates this user's other devices
+  {:noreply, load_counter(socket, u, :auto)}
 end
 
 defp load_counter(socket, c) do
@@ -522,27 +525,23 @@ defp load_counter(socket, c, target),
   do: Flare.cross_device_update(socket, %{flare_count: c.current_count,
         flare_last_updated: format_time(c.last_updated_at)}, target)
 ```
-Pattern: **mount reads DB, handle_event writes DB then assigns the result.** Keep all Ecto in `core/`.
+Pattern: **mount reads DB, handle_event writes DB then assigns the result.** Ecto lives in `core/`.
 
-**Reuse restored state in `mount`**: `Map.get(socket.assigns, :flare_x, default)`. Restored values are already in `socket.assigns` when `mount` starts.
-
-**Timers**: `mount` → `Process.send_after(self(), :refresh, 5_000)`; `handle_info(:refresh, socket)` reschedules and assigns; keep a catch-all `handle_info`.
-
-**Navigation**: `{:noreply, navigate(socket, "other", %{"id" => id})}`. The target receives `params` as a string-keyed map.
-
-**Logout**: `{:noreply, clear_login_token(socket)}` (optionally `Flare.UserState.stop(socket.user_id)`).
+Reuse restored state: `Map.get(socket.assigns, :flare_x, default)`.
+Timers: `Process.send_after(self(), :refresh, 5_000)` + `handle_info` reschedule + catch-all.
+Navigation: `{:noreply, navigate(socket, "other", %{"id" => id})}`.
+Logout: `{:noreply, clear_login_token(socket)}` (optionally `Flare.UserState.stop/1`).
 
 ---
 
 ## 8. Shared multi-user screens
-
 ```elixir
 def topic(_uid, %{"code" => c}), do: "room:#{String.upcase(c)}"
 def topic(_uid, _p), do: :default
 ```
-- The channel subscribes to `"broadcast:room:<CODE>"` and tracks Presence (after authorization).
-- Broadcast: `Flare.broadcast_to_topic("room:#{code}", %{flare_msg: m})`. Receivers patch their own assigns.
-- React to joins/leaves:
+- Channel subscribes to `"broadcast:room:<CODE>"` and tracks Presence (post-authorization).
+- `Flare.broadcast_to_topic("room:#{code}", %{flare_msg: m})`.
+- Presence reaction:
 ```elixir
 def handle_info(%Phoenix.Socket.Broadcast{event: "presence_diff"}, socket) do
   n = "broadcast:room:#{socket.assigns.flare_code}" |> Flare.Presence.list() |> map_size()
@@ -550,28 +549,22 @@ def handle_info(%Phoenix.Socket.Broadcast{event: "presence_diff"}, socket) do
 end
 def handle_info(_m, socket), do: {:noreply, socket}
 ```
-- The Presence topic always has the `"broadcast:"` prefix.
-- Join params reach `topic/2`, `authorize/2`, and `mount/2`. On Web the URL is `/<screen>?code=ABC`. On Android, the dev client URL path and query give the entry screen and params.
+- Presence topic always has the `"broadcast:"` prefix.
+- Join params reach `topic/2`, `authorize/2`, `mount/2`. Web URL `/<screen>?code=ABC`; Android/iOS dev client: typed URL path = screen, query = params.
 
 ---
 
 ## 9. Scaffold and multi-mount
-
-- The client keeps a **content mount** plus **persistent mounts**, each with its own channel, its own rendered view, and its own pending set. All mounts share **one** DivKit variable store. This is how `local_dark_mode` set anywhere affects every region.
-- Persistent regions are joined once at socket open (with `{}` params) and never left. `navigate` only affects content.
-- **Template configuration: only `content` + `bottom_bar`.**
+- Clients keep a **content mount** + **persistent mounts** (own channel, view, pending set each), sharing **one** DivKit variable store.
+- Persistent regions are joined once at socket open (params `{}`) and never left. `navigate` only affects content.
+- **Template config: `content` + `bottom_bar` only.**
   - Web `index.html`: `persistentScreens:[{screen:"bottom_bar",region:"bottom_bar"}]`, `scaffoldRegions:["bottom_bar"]`.
   - Android: `persistentMounts.put("bottom_bar", …)`, `SCAFFOLD_REGIONS = ["bottom_bar"]`, `fl_bottom_bar` in `activity_flare_client.xml`.
-- To add `top_bar`, `drawer`, `end_drawer`, or `overlay`, change **all four** places:
-  1. Router: add `screen "top_bar", …Scaffold.TopBar, region: :top_bar` and include the region in screens' `scaffold:` lists.
-  2. Web `index.html` config.
-  3. Android `FlareClientActivity` (add the `Mount`s; extend `SCAFFOLD_REGIONS`).
-  4. Android `activity_flare_client.xml` (add `FrameLayout`s with ids `fl_top_bar`, `fl_drawer`, `fl_end_drawer`, `fl_overlay`; use the real class names `dev.flareframework.client.TransitionOverlayView` and `…island.AmbientIslandView`).
-- Web `index.html` already contains containers for the extra regions.
-- `overlay` is persistent but intentionally **not** a scaffold-toggle region. It governs its own visibility via a variable (e.g. `flare_overlay_visible`, which is a template global key).
-- More regions means more channels and memory.
-- Region screens are normal screens. **Template bottom bar:**
-
+  - iOS: `FlareClientViewController.setupUI()` builds `flContent` + `flBottomBar` in a `UIStackView`; `persistentMounts["bottom_bar"]`; `ACTIVE_SCAFFOLD_REGIONS = ["bottom_bar"]`.
+- To add `top_bar`/`drawer`/`end_drawer`/`overlay`, change **all** of: router (screens + `scaffold:` lists); Web `index.html` config; Android `FlareClientActivity` + `activity_flare_client.xml` (real class names `dev.flareframework.client.TransitionOverlayView`, `…island.AmbientIslandView`); **iOS `FlareClientViewController.setupUI()` and its region list** (iOS currently only has the bottom bar plumbing, so extra regions need real Swift layout work).
+- `overlay` is persistent but not scaffold-toggled; governs itself via a variable (e.g. `flare_overlay_visible`).
+- More regions = more channels/memory.
+- **Template bottom bar:**
 ```elixir
 defmodule MyApp.FlareApp.Scaffold.BottomBar do
   use Flare.Screen
@@ -585,24 +578,17 @@ defmodule MyApp.FlareApp.Scaffold.BottomBar do
   end
 end
 ```
-Layout: a horizontal container, height 64, children are weighted vertical containers (emoji text + label text) with
-`"action":{"log_id":"btn_tab_home","url":"flare://action?flare_action=tab_tap&tab=home"}`.
-Label color: `@{flare_active_tab == 'home' ? '#8e44ad' : (local_dark_mode ? '#9090a8' : '#888888')}`.
-
-A tab-like screen that navigates by other means should itself `assign(:flare_active_tab, "<tab>")` so the bar highlight follows (the key is global).
+Layout: horizontal container height 64; weighted vertical containers (emoji + label) with `"action":{"log_id":"btn_tab_home","url":"flare://action?flare_action=tab_tap&tab=home"}`; label color `@{flare_active_tab == 'home' ? '#8e44ad' : (local_dark_mode ? '#9090a8' : '#888888')}`.
+A screen reached by other means should `assign(:flare_active_tab, "<tab>")` itself (key is global).
 
 ---
 
 ## 10. Writing client extensions
 
-**Rule:** extensions never live in core (`:flareclient` on Android, `src/flareclient/` on Web). They live in `:flareclient-extensions-builtin`, `:flareclient-extensions-community`, or the app, and are registered explicitly at startup. Later registrations override earlier ones with the same id (a warning is logged). Order: builtin → community → app.
+**Rule:** never in core (`:flareclient` / `src/flareclient/` / `FlareClient/`). Put in builtin/community modules or the app, registered explicitly at startup. Later registration overrides earlier with the same id (warning logged). Order: builtin → community → app.
 
-### Android (Java)
-
-Register in `app/src/main/java/dev/flareframework/app/FlareExtensions.java` (`registerAll()`, called from `MainApplication.onCreate()`, which the manifest declares).
-
+### Android (Java) — register in `app/.../dev/flareframework/app/FlareExtensions.java`
 ```java
-// Task: sync, main thread, no result
 public class CopyTextTask implements FlareClientTask {
   public static final String ID = "copy_text";
   @Override public String id() { return ID; }
@@ -613,63 +599,76 @@ public class CopyTextTask implements FlareClientTask {
 }
 // registerCommunityTasks(): new CopyTextTask().register();
 
-// Plugin: async, MUST call callback.onResult exactly once on every path
 public class DeviceInfoPlugin implements FlareClientPlugin {
   @Override public String id() { return "device_info"; }
   @Override public void launch(Activity host, JSONObject params,
                                FlareClientPluginContext ctx, FlareClientPluginCallback cb) {
-    try {
-      JSONObject d = new JSONObject();
-      d.put("model", android.os.Build.MODEL);
-      cb.onResult(FlareClientPluginResult.ok(d));
-    } catch (Exception e) {
-      cb.onResult(FlareClientPluginResult.error("UNKNOWN", String.valueOf(e.getMessage())));
-    }
+    try { JSONObject d = new JSONObject(); d.put("model", android.os.Build.MODEL);
+          cb.onResult(FlareClientPluginResult.ok(d)); }
+    catch (Exception e) { cb.onResult(FlareClientPluginResult.error("UNKNOWN", String.valueOf(e.getMessage()))); }
   }
 }
 // registerCommunityPlugins(): new DeviceInfoPlugin().register();
 ```
-- Result factories: `ok(JSONObject)`, `error(code,msg)`, `cancelled()`, `unavailable(id)`, `timeout()`, `unknown(Throwable)`.
-- Context: `getAuthToken()`, `getBaseHttpUrl()`, `getScreenName()`, `notifyAuthFailure()`. **Read live every time, never cache.** Call `notifyAuthFailure()` on your own HTTP 401.
-- Permissions: `FlarePluginPermissions.request((AppCompatActivity) host, new String[]{…}, (allGranted, perMap) -> …)`. For other result-launching UI use `host.getActivityResultRegistry().register(UUID-key, contract, cb)`. Never `registerForActivityResult` inside `launch`.
-- Panes implement `FlareNativePaneProvider`: `id()`, `createView(Context, JSONObject props, FlareNativePaneContext)`, `bindView(View, JSONObject, ctx)`, `release(View)`, then `.register()`. Pane context: `getScreenName/getAuthToken/getBaseHttpUrl/notifyAuthFailure/setVariable(name,Object)/fireAction(name,JSONObject)`. Exceptions inside panes are caught and replaced by a red placeholder.
-- Extension modules depend only on `:flareclient`. Use package `dev.flareframework.extensions.community.<…>` (the dumped community directory path omits `dev/`; fix it when adding code).
+- Results: `ok(JSONObject)`, `error(code,msg)`, `cancelled()`, `unavailable(id)`, `timeout()`, `unknown(Throwable)`. Callback **exactly once** on every path.
+- Context (read live, never cache): `getAuthToken()`, `getBaseHttpUrl()`, `getScreenName()`, `notifyAuthFailure()`.
+- Permissions: `FlarePluginPermissions.request((AppCompatActivity) host, new String[]{…}, (allGranted, perMap) -> …)`; other result UI via `host.getActivityResultRegistry().register(UUID-key, contract, cb)`. Never `registerForActivityResult` inside `launch`.
+- Panes: `FlareNativePaneProvider` (`id`, `createView(Context, JSONObject, ctx)`, `bindView`, `release`) + `.register()`. Exceptions in panes are caught.
+- Community package: `dev.flareframework.extensions.community.<…>` (dumped community dir path omits `dev/`; fix when adding code).
 
-### Web (JS), register in `src/app/flareclient-extensions.js` (`registerAll()`), then `npm run build`
+### iOS (Swift) — register in `FlareApp/FlareExtensions.swift` (add calls inside `registerAll()`)
+```swift
+import UIKit
+import FlareClient
 
+public final class CopyTextTask: FlareClientTask {
+    public var id: String { "copy_text" }
+    public init() {}
+    public func execute(host: UIViewController?, params: [String: Any]) {
+        UIPasteboard.general.string = params["text"] as? String ?? ""
+    }
+}
+
+public final class DeviceInfoPlugin: FlareClientPlugin {
+    public var id: String { "device_info" }
+    public init() {}
+    public func launch(host: UIViewController, params: [String: Any],
+                       context: FlareClientPluginContext, callback: FlareClientPluginCallback) {
+        callback.onResult(.ok(["model": UIDevice.current.model]))
+    }
+}
+// in registerAll(): CopyTextTask().register(); DeviceInfoPlugin().register()
+```
+- Results: `.ok(_)`, `.error(code:message:)`, `.cancelled()`, `.unavailable(_)`, `.timeout()`, `.unknown(_)`. Callback exactly once.
+- Permissions: `FlarePluginPermissions.request(.camera|.photoLibrary|.location|.microphone) { granted in … }` (usage strings already in `Info.plist`).
+- Panes: `FlareNativePaneProvider` (`id`, `createView(initialProps:paneContext:)`, `bindView(_:props:paneContext:)`, `releaseView(_:)`) + `.register()`.
+- iOS `FlareExtensions` currently registers tasks + panes only; add a plugin registration line yourself.
+
+### Web (JS) — register in `src/app/flareclient-extensions.js`, then `npm run build`
 ```js
 registerClientTask({ id: "copy_text", execute(params) { navigator.clipboard?.writeText(params.text || ""); } });
-
-registerClientPlugin({
-  id: "device_info",
-  launch(params, context, callback) {
-    callback(ClientPluginResult.ok({ ua: navigator.userAgent }));   // exactly once
-  }
-});
-
-registerNativePane({
-  id: "my_pane",                       // custom element tag: flare-pane-my-pane
-  watchedVariables: ["flare_title"],   // optional; bindView receives {varName:newVal}
+registerClientPlugin({ id: "device_info", launch(params, context, callback) {
+  callback(ClientPluginResult.ok({ ua: navigator.userAgent })); } });
+registerNativePane({ id: "my_pane", watchedVariables: ["flare_title"],
   createView(container, props, paneContext) { container.textContent = props.title || ""; return container; },
-  bindView(view, props, paneContext) { /* … */ },
-  release(view) {}
-});
+  bindView(view, props, paneContext) {}, release(view) {} });
 ```
-- Imports: `registerClientTask` from `../flareclient/task/flare-client-task-registry.js`, `registerNativePane` from `../flareclient/nativepane/flare-native-pane-registry.js`, `registerClientPlugin` from `../flareclient/plugin/flare-client-plugin-registry.js`, result helpers from `../flareclient/plugin/flare-client-plugin-result.js` (`ok, error, cancelled, unavailable, timeoutResult, unknownError`).
-- Plugin context: `getAuthToken(), getBaseHttpUrl(), getScreenName(), notifyAuthFailure()`.
-- `props` are always strings (HTML attributes). **`paneContext` is `null` on Web** (§12 #2). Use `window.__flareClient__` if you must reach the client.
+- Imports: `../flareclient/task/flare-client-task-registry.js`, `../flareclient/nativepane/flare-native-pane-registry.js`, `../flareclient/plugin/flare-client-plugin-registry.js`, result helpers `../flareclient/plugin/flare-client-plugin-result.js` (`ok, error, cancelled, unavailable, timeoutResult, unknownError`).
+- `props` are strings; **`paneContext` is `null` on Web** (§12 #2).
+
+**Cross-platform extension rule:** if a feature must work on all three clients, you must implement it three times (same id, same params, same result shape).
 
 ---
 
 ## 11. Required output when asked to build a screen
 
-Produce, in order:
+Produce, in order (complete files, with paths):
 1. (Optional) `core/` context/schema + migration. No Flare references.
-2. `state/<name>.json`: all `flare_*`, all bound `local_*`, all read `local_flare_pending_*`, `dict` result vars.
-3. `layout/<name>.json`: DivKit card, `templates:{}`, expression-driven dark mode, actions via URL query + `encodeUri`.
-4. `<name>.ex`: `use Flare.Screen`, `screen_dir __DIR__`, `mount/2`, `handle_event/3` clauses plus a catch-all, `handle_info/2` catch-all if you implement it.
-5. Router line (`screen "<name>", Module, scaffold: [...]`).
-6. If you touched client code, remind the user to `npm run build` (web) / rebuild the Android app. Remind them to restart the Phoenix server (dev has `code_reloader: false`).
+2. `state/<name>.json`.
+3. `layout/<name>.json`.
+4. `<name>.ex`.
+5. Router line.
+6. "After pasting": restart Phoenix (dev `code_reloader: false`); `npm run build` if web client code changed; rebuild Android/iOS if native code changed; for cached screens either set `use_cache false` while iterating or restart.
 
 ### Complete example: tasks screen
 
@@ -687,7 +686,7 @@ Produce, in order:
 ```elixir
 defmodule MyApp.FlareApp.Screens.Tasks do
   use Flare.Screen
-  alias MyApp.Core.Tasks          # your Ecto context: list_for_user/1, create_for_user/2, toggle_for_user/2
+  alias MyApp.Core.Tasks   # list_for_user/1, create_for_user/2, toggle_for_user/2
 
   screen_dir __DIR__
   use_cache false
@@ -783,32 +782,40 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, scaffold: [:bottom_bar]`
 
 ---
 
-## 12. Behaviors of the current clients (verified in the source)
+## 12. Behaviors of the current clients (verified in source)
 
-1. **Bottom bar and `scaffold:`/`hide_scaffold` on navigation.** The transition overlay's `hide()` runs `showScaffold("bottom_bar")` on every content `init`, on Web and Android. So `scaffold: []` (or omitting `:bottom_bar`) and `hide_scaffold` issued in the same cycle as `navigate` are undone for `bottom_bar`. Treat `bottom_bar` visibility as always-on after a load. Hiding it reliably requires a later patch or a tap-time `flare://clienttask?task=hide_scaffold&region=bottom_bar`. The same overlay also hides the bar while the error card is showing, which is intended.
-2. **Web native panes get `paneContext = null`**, because registration happens before `FlareClient` initializes the registry.
+1. **Bottom bar vs `scaffold:`/`hide_scaffold` on navigation.** The transition overlay's `hide()` runs `showScaffold("bottom_bar")` on every content `init` (Web, Android, iOS), after `applyScaffold`. So `scaffold: []` and a same-cycle `hide_scaffold` are undone for `bottom_bar`. Treat it as always-on after load; hide it only via a later patch or a tap-time `flare://clienttask?task=hide_scaffold&region=bottom_bar`. The overlay also hides the bar while an error card/fallback shows (intended).
+2. **Web native panes get `paneContext = null`** (registered before `FlareClient` initializes the registry).
 3. **Android ignores DivKit `templates`.**
-4. **Android `layout_update` does not register new variables**, so it re-renders only. Web re-registers and keeps values.
-5. **`null` in a patch is ignored** on both clients (Web: `value !== null`; Android: skips `JSONObject.NULL`).
-6. **Pending-var auto-registration**: see §4.2 #3.
-7. **Web double-tap guard is global per action name** (Android: per mount).
-8. **Plugin `on_*` carries no data** (§5.4 C).
-9. **`local_*` first declaration wins** for the whole client session (§4.1).
-10. **Web `haptic` directive ignores `style`** (the `haptic` clienttask honors it).
-11. **Web `store_login_token` uses `localStorage`.**
-12. **Legacy `local_flare_native_action`** (`NativeFeatureBridge`) works on Android only (a QR *simulation* plus `open_browser`), leaves pending locks, and is unsupported on Web. Don't use it. Use clienttask/clientplugin.
-13. **Failed first loads on Android**: two failed joins, including `unauthorized`, before any content has loaded show the blocking "connection/sign out" screen. After the first successful load, a failed screen shows the per-screen error fallback instead.
-14. **Web/Android URL entry**: Web path `/<screen>` and `?k=v` become join params (`/` = entry screen `home`). Android's dev client builds the same from the URL typed in.
+4. **Android `layout_update` doesn't register new variables** (re-render only). Web and iOS keep values and register only brand-new variables.
+5. **`null` in a patch is ignored** on all clients.
+6. **Pending-var auto-registration:** Web & iOS scan JSON keys and `url` strings; Android only the `"flare_action"` JSON key (§4.2 #3).
+7. **Double-tap guard:** Web global per action name; Android/iOS per mount.
+8. **Plugin `on_*` carries no data.**
+9. **`local_*` first declaration wins** for the client session.
+10. **Web `haptic` directive ignores `style`** (clienttask honors it); Android/iOS honor it.
+11. **Token storage:** Web `localStorage` `flare_token`; Android `SharedPreferences` `flare_auth_token`; iOS `UserDefaults` `flare_auth_token`.
+12. **Legacy `local_flare_native_action`:** Android only (simulated QR + `open_browser`), leaves pending locks; unsupported on Web/iOS. Don't use.
+13. **Android failed first loads:** two failed joins/connections before any content → blocking "connection" fallback. iOS: same threshold logic (2). After first success, a failed screen shows the per-screen error fallback.
+14. **URL entry:** Web path `/<screen>` + `?k=v` → join params (`/` = `home`). Android/iOS dev client: typed URL path/query → entry screen/params.
+15. **iOS action handler reads the URL only:** no `payload` support at all; plugin params and `expect_fields` come from URL query (`expect_fields` comma list). Action name falls back through `flare_action`, `action`, `type`, `name`, then URL path — still always write `flare_action`.
+16. **iOS back navigation:** left-edge swipe = back; empty back stack closes (dismisses) the Flare screen.
+17. **iOS scaffold & regions:** only `bottom_bar` is wired (§9).
+18. **Layout cache:** identical semantics on all three clients (§1.1). Web persists in `localStorage` (quota failures silently fall back to RAM).
+19. **iOS min target iOS 14, ATS allows arbitrary loads** (HTTP dev servers OK); Android `usesCleartextTraffic="true"`. Tighten both for production.
+20. **Android emulator host** is `10.0.2.2`; iOS simulator uses `localhost`.
 
 ---
 
 ## 13. Outdated documentation: ignore these
-
-- `Flare.Commands` (`commands.ex`) still exists but targets `socket.commands`, which `Flare.Socket` no longer has. Calling it raises `KeyError`. READMEs that mention `store_token`, `clear_storage`, `push_command_to_user`, `"commands"` envelopes, `Flare.push_command_to_user/4`, or `Phoenix.Token` signing are outdated. The real names are `Flare.Directives`, `store_login_token`, `clear_login_token`, `push_directive_to_client`, `"directives"`.
-- The README claim that the template's demo credentials bypass the database is outdated. The template authenticates against the `users`/`identities` tables.
-- `flare_demo`/`FlareDemo.AuthController` named in `UserState` docs: use the template's `AuthController`.
-- `scaffold/README.md` Android XML uses `com.example.flare_android_client.TransitionOverlayView`. The real class is `dev.flareframework.client.TransitionOverlayView`.
-- `config :flare, endpoint:` in the template config is unused by Flare.
+- `Flare.Commands` (`commands.ex`) still exists but targets `socket.commands`, which no longer exists → `KeyError`. Anything mentioning `store_token`, `clear_storage`, `push_command_to_user`, `"commands"` envelopes, or `Phoenix.Token` signing is outdated. Real names: `Flare.Directives`, `store_login_token`, `clear_login_token`, `push_directive_to_client`, `"directives"`.
+- README claim that demo credentials bypass the DB: outdated (template uses `users`/`identities`).
+- `flare_demo`/`FlareDemo.AuthController` in `UserState` docs: use the template's `AuthController`.
+- Main README "iOS client not yet implemented": outdated — `flare-ios-client/` exists.
+- `scaffold/README.md` Android XML class `com.example.flare_android_client.TransitionOverlayView` → real `dev.flareframework.client.TransitionOverlayView`.
+- `Flare_Client_Local_Engine_Protocol.md` file-layout section (§16) lists old paths (`flare/plugin/…`, `src/js/…`) and `FlareCommandHandler`; real: `dev/flareframework/client/flare/{plugin,task,export,nativepane,channel,cache}/…`, `src/flareclient/…`, `FlareServerDirectiveHandler`. Its `expect_fields` description predates the iOS URL variant (§5.4 C).
+- `config :flare, endpoint:` in template config is unused.
+- Client comments saying "server issues a guest token on first connect" are outdated; token-less connects are rejected.
 
 ---
 
@@ -817,22 +824,26 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, scaffold: [:bottom_bar]`
 | Symptom | Cause |
 |---|---|
 | List never appears (Web) | `flare_*` array/dict not declared in `state/*.json` |
-| Pending dim never works on Android | `local_flare_pending_<a>` not declared (URL-form actions) |
-| Value doesn't come back after navigating away/back | Not declared in that screen's state JSON and not a `global_key` |
+| Pending dim never works on Android | `local_flare_pending_<a>` not declared |
+| Value gone after navigating away/back | Not declared in that screen's state JSON and not a `global_key` |
 | `:auto` didn't update another screen | Key not declared in *that* screen's state JSON |
-| Field won't clear | Assigned `nil`/removed key; assign `""`/`0`/`false`/`[]` instead |
-| Join error `unauthorized` | `authorize/2` or `roles:` mismatch (strings vs atoms) or missing `role_resolver` |
-| Android shows "Error rendering screen" | Invalid DivKit JSON/enum (strict parsing) or `templates` use |
+| Field won't clear | Assigned `nil`/removed key; assign `""`/`0`/`false`/`[]` |
+| Join `unauthorized` | `authorize/2`/`roles:` mismatch (strings vs atoms) or missing `role_resolver` |
+| Android "Error rendering screen" | Invalid DivKit JSON/enum or `templates` use |
 | Web changes not visible | Forgot `npm run build` |
-| `.ex` changes not visible | Server needs restart (template `code_reloader: false`) |
-| JSON change not visible | Cached screen: set `use_cache false`, restart, or `Flare.update_layout/2` |
-| Event ignored | Missing `flare_action` in URL, or the same action already in flight |
-| Channel crashes on tap | `handle_event` raised or returned a non-`{:noreply,_}`/`{:error,_}` value |
-| Item row action has empty params | Loop variable used in `payload` instead of `url` |
+| `.ex` changes not visible | Restart server |
+| JSON edit not visible on client | Server cached it: `use_cache false`, restart, or `Flare.update_layout/2`. (Client cache refreshes by itself once the server hash changes.) |
+| Old layout keeps showing after you edited JSON | Server not restarted (ETS has old copy & old hash, so clients get a HIT on the old layout) |
+| Cached screen log: "layout_cached but local copy missing" | Normal self-heal (client rejoins without hash); not an error |
+| Event ignored | Missing `flare_action`, or same action in flight |
+| Channel crashes on tap | `handle_event` raised/returned bad shape |
+| Loop row action has empty params | Loop variable used in `payload` instead of `url` |
+| Plugin works on Android/Web, not iOS | Params/`expect_fields` only in `payload` (iOS needs URL form) |
+| Tap does nothing, button stays dim ~10 s | Server sent no reply (malformed event) → push timeout |
 
 ---
 
-## 15. API cheat sheet (complete list: anything else doesn't exist)
+## 15. API cheat sheet (anything else doesn't exist)
 
 ```
 Screen:      use Flare.Screen · screen_dir/1 · use_cache/1 · mount/2 handle_event/3 handle_info/2 authorize/2 topic/2
@@ -851,20 +862,25 @@ Built-in tasks: open_browser force_logout haptic show_alert show_scaffold hide_s
 Built-in pane: placeholder_pane
 Reserved client vars: local_dark_mode local_drawer_open local_end_drawer_open local_flare_pending_<action>
                       local_connection_lost_{icon,title,message} local_screen_error_message
+Reserved join param: _layout_hash
+Reserved envelope fields: layout_hash layout_cached scaffold directives
 ```
 
 ---
 
-## 16. Final pre-flight checklist (run it on every generated screen)
+## 16. Final pre-flight checklist (every generated screen)
 
-- [ ] `use Flare.Screen` followed immediately by `screen_dir __DIR__`; `mount/2` defined.
-- [ ] Router name = JSON file names; screen registered; `scaffold:` set deliberately.
-- [ ] Every `assign` key is an atom, and `assign/2` receives a keyword list, never a map.
+- [ ] Complete files with paths; "After pasting" list included.
+- [ ] `use Flare.Screen` then `screen_dir __DIR__`; `mount/2` defined.
+- [ ] Router name = JSON file names; screen registered; `scaffold:` deliberate.
+- [ ] `assign` keys atoms; `assign/2` gets a keyword list, never a map.
 - [ ] No `local_*` assigns, no `nil` assigns, no structs/tuples, no directives in `mount`.
-- [ ] Every `flare_*`, bound `local_*`, read `local_flare_pending_*`, and plugin `result_var` is declared with the right type; arrays/dicts are declared.
-- [ ] Actions use `flare://action?flare_action=…&k=@{encodeUri(…)}`; loop data only in `url`; unique action names.
-- [ ] `handle_event` has a catch-all clause; query values are parsed as strings; every clause returns `{:noreply, socket}` (or `{:error, _}`); `handle_info` returns `{:noreply, socket}`.
-- [ ] List rows are string-keyed maps; `item_builder` uses `getXFromDict`, no dot syntax, and a declared array.
+- [ ] No per-user layouts; no `_layout_hash` param use.
+- [ ] Every `flare_*`, bound `local_*`, read `local_flare_pending_*`, plugin `result_var` declared with correct type; arrays/dicts declared.
+- [ ] Actions: `flare://action?flare_action=…&k=@{encodeUri(…)}`; loop data only in `url`; unique action names.
+- [ ] Plugin invocations: params in URL; `expect_fields` in both payload and URL.
+- [ ] `handle_event` has a catch-all; query values parsed as strings; returns `{:noreply, socket}`/`{:error,_}`; `handle_info` returns `{:noreply, socket}`.
+- [ ] List rows string-keyed maps; `item_builder` uses `getXFromDict` and a declared array.
 - [ ] DivKit JSON: `card.log_id`, `state_id`, `"templates": {}`, `log_id` on each action, single quotes in expressions, valid enums, top padding ~56.
-- [ ] Real-time sync chosen deliberately: `cross_device_update` (same user, `:auto` needs declarations in each screen), `global_keys`, `broadcast_to_topic` (multi-user).
-- [ ] Reminders given: rebuild web client / restart server / rebuild Android when relevant.
+- [ ] Sync strategy chosen deliberately: `cross_device_update` (same user; `:auto` needs declarations), `global_keys`, `broadcast_to_topic` (multi-user).
+- [ ] Reminders given (restart server / `npm run build` / rebuild native clients / `use_cache false` while iterating).
