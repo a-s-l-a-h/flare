@@ -1,0 +1,21 @@
+# Compiled CLI binaries (local `go build` / `-o flare` / `-o flare.exe`)
+/flare
+/flare.exe
+/flare-cli
+/flare-cli.exe
+*.exe
+*.dll
+*.so
+*.dylib
+
+# GoReleaser output (`.goreleaser.yml` builds archives & checksums into dist/)
+/dist/
+
+# Go test & coverage artifacts
+*.test
+*.out
+coverage.*
+*.prof
+
+
+*.sum

@@ -1,0 +1,27 @@
+version: 2
+project_name: flare
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: flare
+    main: .
+    binary: flare
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w
+      - -X main.cliVersion={{ .Version }}
+      - -X main.defaultRepo=a-s-l-a-h/flare
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: checksums.txt

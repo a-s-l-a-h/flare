@@ -134,3 +134,23 @@ Pods/
 *.cer
 *.key
 *.pem
+
+
+# ==========================================
+# Go / Flare CLI (flare-cli)
+# ==========================================
+/flare-cli/flare
+/flare-cli/flare.exe
+/flare-cli/flare-cli
+/flare-cli/flare-cli.exe
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+*.prof
+
+
+*.sum
