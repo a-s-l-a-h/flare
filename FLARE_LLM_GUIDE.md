@@ -27,6 +27,7 @@ Evidence tags:
    - Do not invent modules, Ecto fields, or config keys. If you need a table that doesn't exist, include the migration + schema.
 8. **Layouts are identical for every user.** The layout file is static per screen name and is cached by hash (§1.1). Personalize with state variables (`flare_*`), never by generating different layout JSON per user.
 9. **Reserved join param: `_layout_hash`.** Never use that key in `navigate/3` params or in your own params. The server strips it before `topic/2`, `authorize/2`, `mount/2`.
+10. **State is explicit.** A plain `assign` is screen-local and dies with the screen. The database is the source of truth: read it in `mount/2`. Use `put_user_state`/`get_user_state` only for cheap navigation memory (§4.6), and `global_keys` only for values that must stay in sync across all of a user's open screens.
 
 ---
 
@@ -38,14 +39,15 @@ Host Phoenix app  <app>/lib/<app>/
   http/        Endpoint, HttpRouter, AuthController, PageController, UserSocket
   flare_app/   FlareRouter, scaffold/, screens/
 Flare library  flare/lib/
-  Flare               public push/broadcast/sync API
-  Flare.Application   ETS cache, Registry, UserSupervisor, PubSub, Presence, warms cache
-  Flare.Channel       Phoenix.Channel for topic "flare:<screen_name>"
-  Flare.UserState     one GenServer per user_id (RAM cache of flare_* values)
-  Flare.Layout        ETS layout cache + layout hash + envelope builders
-  Flare.Diff          flat-map diff (strips local_*)
-  Flare.Presence      Phoenix.Presence for shared screens
-  Flare.Serializer    JSON text frames or v1 gzip binary frames
+  Flare                 public push/broadcast/sync API
+  Flare.Application     ETS cache, Registry, UserSupervisor, PubSub, Presence, warms cache
+  Flare.Channel         Phoenix.Channel for topic "flare:<screen_name>"
+  Flare.UserStateStore  per-user in-memory store of flare_* values (lazy GenServer per user_id) + screen API
+  Flare.Janitor         only when config distributed: true
+  Flare.Layout          ETS layout cache + layout hash + envelope builders
+  Flare.Diff            flat-map diff (strips local_*)
+  Flare.Presence        Phoenix.Presence for shared screens
+  Flare.Serializer      JSON text frames or v1 gzip binary frames
 Clients  flare-web-client/  flare-android-client/  flare-ios-client/
   Mounts (content + persistent regions), one shared DivKit variable store,
   FlareScreenCache (hash cache), action router (flare://action | clienttask | clientplugin), native panes
@@ -58,16 +60,15 @@ Clients  flare-web-client/  flare-android-client/  flare-ios-client/
 3. **Join `flare:<screen_name>`** with optional params (string-keyed map; clients add `_layout_hash` when they hold a cached layout). `Flare.Channel` then:
    1. Rejects if `user_id` nil (`authentication_required`).
    2. Pops `_layout_hash` out of params.
-   3. `Flare.UserState.ensure_started(user_id)`.
-   4. Subscribes to `"user:#{user_id}"`, `"screen:#{user_id}:#{screen}"`, `"broadcast:#{screen}"` (or `"broadcast:#{custom}"` from `topic/2`).
-   5. Resolves module via `router.screen_for!(screen)`.
-   6. **Authorizes** (`authorize/2`, else router `roles:`, else open). Failure → `{"reason":"unauthorized","detail":...}`; `mount` never runs.
-   7. Restores saved assigns: `UserState.get_all |> Map.take(declared_names ++ global_keys)`.
-   8. If `topic/2` returned a custom topic: `Flare.Presence.track(self(), "broadcast:<custom>", user_id, %{})`.
-   9. Calls `mount(params, socket)`. `{:error, r}` → `mount_rejected`.
-   10. Join OK, then pushes **`init`** (full, or "layout cached" variant, §1.1).
-4. **Tap.** Client pushes `event`. Server runs `handle_event/3`, diffs old vs new assigns, splits global vs screen keys, persists, pushes **`patch`** (only if diff or directives non-empty) and replies `:ok`.
-5. **Terminate.** Full assigns saved to `UserState` (only `flare_*` keys kept).
+   3. Subscribes to `"user:#{user_id}"`, `"screen:#{user_id}:#{screen}"`, `"broadcast:#{screen}"` (or `"broadcast:#{custom}"` from `topic/2`). **No per-user process is started at join**; the store is created lazily on the first write.
+   4. Resolves module via `router.screen_for!(screen)`.
+   5. **Authorizes** (`authorize/2`, else router `roles:`, else open). Failure → `{"reason":"unauthorized","detail":...}`; `mount` never runs.
+   6. Restores **only `global_keys`** from the user store into `socket.assigns` (skipped entirely if no `global_keys` are configured). Everything else starts clean; `mount/2` reads remembered values explicitly with `get_user_state/3`.
+   7. If `topic/2` returned a custom topic: `Flare.Presence.track(self(), "broadcast:<custom>", user_id, %{})`.
+   8. Calls `mount(params, socket)`. `{:error, r}` → `mount_rejected`.
+   9. Join OK, then pushes **`init`** (full, or "layout cached" variant, §1.1).
+4. **Tap.** Client pushes `event`. Server runs `handle_event/3`, diffs old vs new assigns, splits global vs screen keys, saves+broadcasts global keys, pushes **`patch`** (only if diff or directives non-empty) and replies `:ok`. Screen-local keys are patched to the client but **not** stored.
+5. **Terminate.** Only `global_keys` are flushed to the store. Plain assigns die with the screen unless saved with `put_user_state/2,3`.
 
 ### Wire frames (Phoenix v2 array `[join_ref, ref, topic, event, payload]`)
 
@@ -82,9 +83,9 @@ Clients  flare-web-client/  flare-android-client/  flare-ios-client/
 
 - `layout_hash` appears **only** for `use_cache true` screens. `use_cache false` screens never send a hash and always send the full payload.
 - With `optimize: true`, a *full* `init`/`layout_update` for a cached screen is a **binary gzip frame**; a cache-hit `init` is a tiny **text** frame (it has no layout to compress). Clients decode both automatically. Never hand-write frames.
-- `init.state` contains **every** assign, unfiltered, and is **never cached** by clients. This is why you never assign `local_*` on the server.
+- `init.state` contains **every** assign after `mount/2`, unfiltered, and is **never cached** by clients. This is why you never assign `local_*` on the server.
 
-### 1.1 Layout hash cache (what changed vs the old guide)
+### 1.1 Layout hash cache
 
 - On every layout load into RAM (boot, `Flare.update_layout/2`, ETS-miss recovery) the server computes one SHA-256 over the **raw file bytes**: `sha256("v1:" <> screen <> 0 <> layout_bytes <> 0 <> state_bytes)` (state bytes `""` if no state file). Hex lowercase. Opaque to clients.
 - Clients send the hash they hold as join param `_layout_hash`. Auth, `authorize/2`, `mount/2` **always run first**. Then:
@@ -126,7 +127,7 @@ Clients  flare-web-client/  flare-android-client/  flare-ios-client/
 
 The sibling layout is load-bearing: `mix.exs` has `{:flare, path: "../flare"}`; `endpoint.ex`/`page_controller.ex` use `Path.expand("../../../../flare-web-client/dist", __DIR__)`.
 
-**Generator gap:** `create_flare_project.py` `STATIC_COPY_ITEMS` does **not** include `flare-ios-client`. Add `"flare-ios-client"` (and optionally `"Flare_Client_Local_Engine_Protocol.md"`, `"FLARE_LLM_GUIDE.md"`, `"FLARE_PROTOCOL_GUIDE.md"`) to that list if you want generated projects to contain them.
+**Generator gap:** `create_flare_project.py` `STATIC_COPY_ITEMS` does **not** include `flare-ios-client`. Add `"flare-ios-client"` (and optionally `"Flare_Client_Local_Engine_Protocol.md"`, `"FLARE_LLM_GUIDE.md"`, `"FLARE_PROTOCOL_GUIDE.md"`) to that list if you want generated projects to contain them. (The `flare` CLI `flare add ios` does not have this gap.)
 
 **Naming invariants**
 - Router name `"x"` ⇄ `layout/x.json` ⇄ `state/x.json` (identical strings).
@@ -147,7 +148,7 @@ cd <app_name> && mix deps.get && mix ecto.create && mix ecto.migrate && mix phx.
 
 ### 3.1 `use Flare.Screen`
 
-Auto-imports `Flare.Socket.assign/2,3`, all of `Flare.Directives`, and `screen_dir/1`, `use_cache/1`.
+Auto-imports `Flare.Socket.assign/2,3`, all of `Flare.Directives`, `screen_dir/1`, `use_cache/1`, and the user-state API from `Flare.UserStateStore`: `put_user_state/2,3`, `get_user_state/2,3`, `delete_user_state/2`, `clear_user_state/1`, `user_state_keys/1` (§4.6).
 
 ```elixir
 defmodule MyApp.FlareApp.Screens.Example do
@@ -183,6 +184,7 @@ end
 **Semantics**
 - `params`/`payload` are **string-keyed** maps. Every URL query value is a **string**. Trim and parse in Elixir.
 - `socket.user_id` is always non-nil.
+- `socket.assigns` at the start of `mount/2` is **clean**: it contains only `global_keys` values (if any were stored).
 - `handle_event` payload **includes** `"flare_action" => "<name>"` plus all query params.
 - A raising callback crashes the channel (client rejoins). Add catch-all clauses.
 - A `handle_event` return other than `{:noreply,_}`/`{:error,_}` crashes the channel. `handle_info` must return exactly `{:noreply, socket}`.
@@ -243,9 +245,9 @@ end
 
 | Function | Behavior |
 |---|---|
-| `cross_device_update(socket, changes_map, target \\ :same_screen)` → **socket** | Assigns on `socket` and pushes to this user's *other* channels (excludes `self()`). `target`: `:same_screen`; `"screen"`; `["a","b"]`; `:auto` = every screen of this user that **declares the key in its own `state/<screen>.json`** (global_keys alone don't count). Call before `{:noreply, socket}`. |
-| `sync_user_state(user_id, map)` → diff | Updates `UserState`, broadcasts to all of that user's open channels (incl. caller's). |
-| `sync_user_state(user_id, fun/1)` → diff | `fun.(current_data) -> changes_map`, atomic inside the GenServer. Pure, fast, no DB. |
+| `cross_device_update(socket, changes_map, target \\ :same_screen)` → **socket** | Assigns on `socket` and pushes to this user's *other* channels (excludes `self()`). `target`: `:same_screen`; `"screen"`; `["a","b"]`; `:auto` = every screen of this user that **declares the key in its own `state/<screen>.json`** (global_keys alone don't count). Call before `{:noreply, socket}`. Does **not** store anything. |
+| `sync_user_state(user_id, map)` → diff | Updates the user store, broadcasts to all of that user's open channels (incl. caller's). |
+| `sync_user_state(user_id, fun/1)` → diff | `fun.(current_data) -> changes_map`, atomic inside the user's store process. Pure, fast, no DB. |
 | `push_to_user(user_id, screen, changes_map)` | `patch` to that user's open `screen` (no-op if closed). |
 | `push_directive_to_client(user_id, screen, type_str, payload \\ %{})` | One directive to that screen. |
 | `update_layout(user_id, screen)` | Re-reads JSON from disk, refreshes ETS (+new hash) if cached, pushes `layout_update`. |
@@ -255,7 +257,7 @@ end
 Return types: `cross_device_update` returns a socket; the rest don't.
 
 ### 3.6 Other modules
-- `Flare.UserState`: `ensure_started/1`, `update/2`, `update_with/2`, `save/2` (keeps only `flare_*`, nil removes), `get_all/1`, `invalidate/2`, `stop/1`. Idle timeout default 300 000 ms (`config :flare, user_state_timeout:`).
+- `Flare.UserStateStore` raw API (take a `user_id`): `update/2`, `update_with/2`, `save/2` (keeps only `flare_*`, nil removes, empty map is a no-op), `get_all/1` (never starts a process), `invalidate/2`, `stop/1`, `owner_node/1`. The per-user process is created **lazily on the first write** and stops after `user_state_timeout` (default 300 000 ms) of inactivity. Screen-facing API: §4.6.
 - `Flare.Layout`: `init_cache/0`, `warm_cache/1`, `invalidate/1`, `declared_variable_names/2`.
 - `Flare.Diff`: `compute/2`, `empty?/1`, `split/2`.
 - `Flare.Presence`: standard `Phoenix.Presence`.
@@ -269,8 +271,11 @@ config :flare,
   role_resolver: {MyApp.Core.Accounts.User, :get_role, 1},
   enable_logging: true,
   user_state_timeout: 600_000,
-  optimize: true
+  optimize: true,
+  distributed: false     # true = one owner node per user store (set via FLARE_DISTRIBUTED in runtime.exs)
 ```
+There is no `auto_persist` option anymore; it was removed. Remove it from any config.
+
 Endpoint:
 ```elixir
 socket "/socket", MyApp.Http.UserSocket,
@@ -300,7 +305,7 @@ def id(_), do: nil
 
 | Prefix | Owner | Behavior |
 |---|---|---|
-| `flare_x` | Server | `assign` it. Diffed after every `handle_event`/`handle_info`. Cached in `UserState`. Restored on later joins **only if** declared in that screen's `state/*.json` or in `global_keys`. |
+| `flare_x` | Server | `assign` it. Diffed after every `handle_event`/`handle_info` and patched to the client. **Screen-local: dies when the screen closes.** To remember it across navigation use `put_user_state(socket, :flare_x, v)` and read it back in `mount/2` with `get_user_state(socket, :flare_x, default)`. Keys listed in `global_keys` are the exception: auto-saved, auto-restored, broadcast to all of the user's open screens. |
 | `local_x` | Client | Declared in `state/*.json`. Never diffed/persisted. **Never `assign` on the server** (`Diff` strips it from patches, but `init.state` is unfiltered and would overwrite the client value). |
 | `local_flare_pending_<action>` | SDK | `true` from tap until ACK/patch, then `false`. Use for loading UI. |
 
@@ -328,7 +333,7 @@ def id(_), do: nil
 Types: `string | integer | number | boolean | array | dict`.
 
 **Mandatory declarations**
-1. Every `flare_*` the screen uses (restore on revisit + type). **Arrays/dicts are mandatory** (Web silently skips undeclared arrays/objects).
+1. Every `flare_*` the screen uses (client type registration; also required for `Flare.cross_device_update(..., :auto)` to reach the screen). **Arrays/dicts are mandatory** (Web silently skips undeclared arrays/objects). Declaration no longer causes any automatic restore on join.
 2. Every `local_*` bound by the layout (input `text_variable`, toggles, plugin `result_var`).
 3. Every `local_flare_pending_<action>` the layout *reads*, when actions use the URL form. Android auto-registers pending vars only by scanning for a JSON key named `"flare_action"`, not inside URL strings. Web and iOS scan both. Declaring is always safe.
 
@@ -343,10 +348,41 @@ This file is part of the layout hash: changing it refreshes client caches (§1.1
 - Global-key changes reach the originating screen via a second `patch` (the `{:state_update}` broadcast).
 
 ### 4.4 `global_keys`
-A key listed there is saved via `UserState.update` and broadcast to **all** open channels of that user. Template: `:flare_active_tab`. Everything else is screen-local (`save/2`, patched only to its own channel).
+A key listed there is saved via `UserStateStore.update` and broadcast to **all** open channels of that user. It is also the **only** kind of value restored automatically into `socket.assigns` on join. Template: `:flare_active_tab`. Everything else is screen-local (patched only to its own channel, not stored).
+
+Caveat: if a screen's `mount/2` assigns a global key unconditionally (template `BottomBar` assigns `flare_active_tab: "home"`), it overrides the restored value. To keep the restored value use `Map.get(socket.assigns, :flare_active_tab, "home")`.
 
 ### 4.5 `"exported": true`
 One-way, read-only mirror to `FlareExportedVariables` (Web `window.FlareExportedVariables`; Android `dev.flareframework.client.flare.export.FlareExportedVariables`; iOS `FlareExportedVariables`) for native code outside DivKit. Updates on variable updates, not necessarily at first registration.
+
+### 4.6 Explicit user state (navigation memory)
+
+The user store is a **cache**, never the source of truth. Anything that must survive restarts or be shared across devices lives in the DB and is re-read in `mount/2`.
+
+```elixir
+def mount(_params, socket) do
+  user = Accounts.get_user!(socket.user_id)                  # DB = fresh truth
+  tab  = get_user_state(socket, :flare_tab, "overview")      # cache = navigation memory
+  {:ok, assign(socket, flare_username: user.name, flare_tab: tab)}
+end
+
+def handle_event("pick_tab", %{"tab" => tab}, socket) do
+  {:noreply, put_user_state(socket, :flare_tab, tab)}        # assigns AND stores
+end
+```
+
+| Function | Behavior |
+|---|---|
+| `put_user_state(socket, key, value)` / `put_user_state(socket, map)` | Validates, stores, **and assigns** on the socket. Returns the socket. |
+| `get_user_state(socket, key, default \\ nil)` | Reads one stored value. Never starts a process. |
+| `delete_user_state(socket, key_or_keys)` | Removes keys. Returns the socket. |
+| `clear_user_state(socket)` | Wipes the user's whole store (use on logout). Returns the socket. |
+| `user_state_keys(socket)` | Lists stored keys. |
+
+Rules (violations raise `ArgumentError`):
+- keys are atoms starting with `flare_`
+- values are JSON-encodable and **never `nil`** (use `delete_user_state/2` to remove)
+- after `put_user_state`, a plain `assign` of the same key does **not** update the stored copy; call `put_user_state` again.
 
 ---
 
@@ -441,7 +477,7 @@ Unknown task → "Action unavailable" toast/alert.
 }
 ```
 - `plugin`, `result_var` required. `on_*`, `timeout_ms` (default 30000) optional.
-- **Cross-platform input rule (new, derived from the three action handlers):**
+- **Cross-platform input rule (derived from the three action handlers):**
   - **Plugin params: put every param in URL query params.** Android/Web merge `payload.params` too, but **iOS ignores `payload` entirely**. `payload.params` is static-only anyway.
   - **`expect_fields`:** Android and Web read it **only from `payload.expect_fields` (array)**; iOS reads it **only from the URL `expect_fields=a,b` (comma list)**. To work everywhere, supply **both** (as above). On Android/Web the URL copy is harmlessly passed to the plugin as an ordinary param.
 - Reserved URL keys (not passed to the plugin as params): `plugin, result_var, on_success, on_error, on_cancel, timeout_ms` (iOS additionally reserves `expect_fields`).
@@ -525,12 +561,12 @@ defp load_counter(socket, c, target),
   do: Flare.cross_device_update(socket, %{flare_count: c.current_count,
         flare_last_updated: format_time(c.last_updated_at)}, target)
 ```
-Pattern: **mount reads DB, handle_event writes DB then assigns the result.** Ecto lives in `core/`.
+Pattern: **mount reads DB, handle_event writes DB then assigns the result.** Ecto lives in `core/`. Nothing here touches the user store.
 
-Reuse restored state: `Map.get(socket.assigns, :flare_x, default)`.
+Remembering a UI value across navigation (not DB data): `put_user_state` in the handler, `get_user_state(socket, :flare_x, default)` in `mount/2` (§4.6).
 Timers: `Process.send_after(self(), :refresh, 5_000)` + `handle_info` reschedule + catch-all.
 Navigation: `{:noreply, navigate(socket, "other", %{"id" => id})}`.
-Logout: `{:noreply, clear_login_token(socket)}` (optionally `Flare.UserState.stop/1`).
+Logout: `{:noreply, socket |> clear_user_state() |> clear_login_token()}`.
 
 ---
 
@@ -579,7 +615,7 @@ defmodule MyApp.FlareApp.Scaffold.BottomBar do
 end
 ```
 Layout: horizontal container height 64; weighted vertical containers (emoji + label) with `"action":{"log_id":"btn_tab_home","url":"flare://action?flare_action=tab_tap&tab=home"}`; label color `@{flare_active_tab == 'home' ? '#8e44ad' : (local_dark_mode ? '#9090a8' : '#888888')}`.
-A screen reached by other means should `assign(:flare_active_tab, "<tab>")` itself (key is global).
+A screen reached by other means should `assign(:flare_active_tab, "<tab>")` itself (key is global). Note the `mount` above overrides a restored `flare_active_tab` with `"home"` (§4.4 caveat).
 
 ---
 
@@ -809,8 +845,10 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, scaffold: [:bottom_bar]`
 
 ## 13. Outdated documentation: ignore these
 - `Flare.Commands` (`commands.ex`) still exists but targets `socket.commands`, which no longer exists → `KeyError`. Anything mentioning `store_token`, `clear_storage`, `push_command_to_user`, `"commands"` envelopes, or `Phoenix.Token` signing is outdated. Real names: `Flare.Directives`, `store_login_token`, `clear_login_token`, `push_directive_to_client`, `"directives"`.
+- `Flare.UserState` is now **`Flare.UserStateStore`** (it also holds the screen API). Docs/READMEs that say "UserState GenServer started at join", "cached flare_ values are already in socket.assigns", or "restored from state JSON declarations" are outdated.
+- `config :flare, auto_persist: ...` was removed. Any doc mentioning it is outdated.
 - README claim that demo credentials bypass the DB: outdated (template uses `users`/`identities`).
-- `flare_demo`/`FlareDemo.AuthController` in `UserState` docs: use the template's `AuthController`.
+- `flare_demo`/`FlareDemo.AuthController` in older docs: use the template's `AuthController`.
 - Main README "iOS client not yet implemented": outdated — `flare-ios-client/` exists.
 - `scaffold/README.md` Android XML class `com.example.flare_android_client.TransitionOverlayView` → real `dev.flareframework.client.TransitionOverlayView`.
 - `Flare_Client_Local_Engine_Protocol.md` file-layout section (§16) lists old paths (`flare/plugin/…`, `src/js/…`) and `FlareCommandHandler`; real: `dev/flareframework/client/flare/{plugin,task,export,nativepane,channel,cache}/…`, `src/flareclient/…`, `FlareServerDirectiveHandler`. Its `expect_fields` description predates the iOS URL variant (§5.4 C).
@@ -825,7 +863,11 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, scaffold: [:bottom_bar]`
 |---|---|
 | List never appears (Web) | `flare_*` array/dict not declared in `state/*.json` |
 | Pending dim never works on Android | `local_flare_pending_<a>` not declared |
-| Value gone after navigating away/back | Not declared in that screen's state JSON and not a `global_key` |
+| Value gone after navigating away/back | It was a plain `assign` (screen-local). Use `put_user_state` + `get_user_state` in `mount/2`, or add the key to `global_keys` |
+| `get_user_state` returns the default | Value was only `assign`ed, never `put_user_state`d; or the idle timeout expired the store (cache only, reload from DB) |
+| `put_user_state` raises `ArgumentError` | Key not an atom starting with `flare_`, or value is `nil` (use `delete_user_state`) |
+| Stored value doesn't change after `assign` | After `put_user_state`, call `put_user_state` again to update the stored copy |
+| Restored global key overwritten on join | `mount/2` assigns it unconditionally; use `Map.get(socket.assigns, :key, default)` |
 | `:auto` didn't update another screen | Key not declared in *that* screen's state JSON |
 | Field won't clear | Assigned `nil`/removed key; assign `""`/`0`/`false`/`[]` |
 | Join `unauthorized` | `authorize/2`/`roles:` mismatch (strings vs atoms) or missing `role_resolver` |
@@ -848,11 +890,13 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, scaffold: [:bottom_bar]`
 ```
 Screen:      use Flare.Screen · screen_dir/1 · use_cache/1 · mount/2 handle_event/3 handle_info/2 authorize/2 topic/2
 Socket:      assign/2 (keyword list) · assign/3 (atom key) · fields user_id screen_module screen_name assigns directives
+UserState (screen API, auto-imported):
+             put_user_state/2,3 · get_user_state/2,3 · delete_user_state/2 · clear_user_state/1 · user_state_keys/1
 Directives:  navigate/2,3 · show_alert/3,4 · store_login_token/2 · clear_login_token/1 · haptic/1,2 · hide_scaffold/2 · show_scaffold/2
 Router:      use Flare.Router · screen/2,3 (opts: roles, scaffold, region) · registered_screens/0
 Flare:       push_to_user/3 · push_directive_to_client/3,4 · update_layout/2 · broadcast_to_screen/2 · broadcast_to_topic/2
              cross_device_update/2,3 (returns socket) · sync_user_state/2 (map | fun/1)
-UserState:   ensure_started/1 · update/2 · update_with/2 · save/2 · get_all/1 · invalidate/2 · stop/1
+UserStateStore (raw, takes user_id): update/2 · update_with/2 · save/2 · get_all/1 · invalidate/2 · stop/1 · owner_node/1
 Layout:      init_cache/0 · warm_cache/1 · invalidate/1 · declared_variable_names/2
 Diff:        compute/2 · empty?/1 · split/2
 Presence:    Phoenix.Presence API (Flare.Presence.list/1 …)
@@ -882,5 +926,6 @@ Reserved envelope fields: layout_hash layout_cached scaffold directives
 - [ ] `handle_event` has a catch-all; query values parsed as strings; returns `{:noreply, socket}`/`{:error,_}`; `handle_info` returns `{:noreply, socket}`.
 - [ ] List rows string-keyed maps; `item_builder` uses `getXFromDict` and a declared array.
 - [ ] DivKit JSON: `card.log_id`, `state_id`, `"templates": {}`, `log_id` on each action, single quotes in expressions, valid enums, top padding ~56.
+- [ ] State is explicit: real data read from the DB in `mount/2`; navigation memory only via `put_user_state`/`get_user_state` (atom `flare_` keys, never nil); no reliance on automatic restore except `global_keys`.
 - [ ] Sync strategy chosen deliberately: `cross_device_update` (same user; `:auto` needs declarations), `global_keys`, `broadcast_to_topic` (multi-user).
 - [ ] Reminders given (restart server / `npm run build` / rebuild native clients / `use_cache false` while iterating).
