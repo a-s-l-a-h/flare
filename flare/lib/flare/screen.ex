@@ -156,6 +156,18 @@ defmodule Flare.Screen do
       @behaviour Flare.Screen
 
       import Flare.Socket,    only: [assign: 2, assign: 3]
+
+      # Explicit per-user store (survives navigation). See Flare.UserStore.
+      import Flare.UserStateStore,
+        only: [
+          put_user_state: 2,
+          put_user_state: 3,
+          get_user_state: 2,
+          get_user_state: 3,
+          delete_user_state: 2,
+          clear_user_state: 1,
+          user_state_keys: 1
+        ]
       import Flare.Directives
       import Flare.Screen,    only: [screen_dir: 1, use_cache: 1]
 

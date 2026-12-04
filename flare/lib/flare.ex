@@ -48,7 +48,7 @@ defmodule Flare do
   Updates flare_ values for a user and pushes the change to every screen
   that SAME user currently has open — other tabs, other devices, any
   screen name. Scoped strictly to this one user_id; it cannot reach any
-  other user's connections (see Flare.UserState.update/2 for why).
+  other user's connections (see Flare.UserStateStore.update/2 for why).
 
   You always name the exact key(s) you want synced — there is no "sync
   everything" mode. Pass one key, or several, in either form:
@@ -80,7 +80,7 @@ defmodule Flare do
      brings back the exact race this form exists to avoid:
 
         # BAD — two devices can both read the same stale count:
-        count = Flare.UserState.get_all(user_id)[:flare_cart_count] || 0
+        count = Flare.UserStateStore.get_all(user_id)[:flare_cart_count] || 0
         Flare.sync_user_state(user_id, %{flare_cart_count: count + 1})
 
   Call this only where you actually want the value to reach this user's
@@ -88,11 +88,11 @@ defmodule Flare do
   just use plain assign/2,3 with no call to this function at all.
   """
   def sync_user_state(user_id, changes) when is_map(changes) do
-    Flare.UserState.update(user_id, changes)
+    Flare.UserStateStore.update(user_id, changes)
   end
 
   def sync_user_state(user_id, fun) when is_function(fun, 1) do
-    Flare.UserState.update_with(user_id, fun)
+    Flare.UserStateStore.update_with(user_id, fun)
   end
 
   # ---------------------------------------------------------------------------

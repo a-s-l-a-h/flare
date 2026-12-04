@@ -75,9 +75,9 @@ defmodule Flare.Channel do
     # client_hash is only used at the very end to build the init envelope.
     {client_hash, params} = Map.pop(params || %{}, "_layout_hash")
 
-    # Start UserState for this user — idempotent, safe to call if already running.
-    # Must happen before any state read below.
-    Flare.UserState.ensure_started(user_id)
+    # NOTE: no UserState process is started here anymore. The store is explicit:
+    # it is created lazily on the first write (put_user_state / global_keys) and
+    # reads (get_all) never create it. Users who store nothing cost no process.
 
     # Subscribe to PubSub topics for this user and screen.
     Phoenix.PubSub.subscribe(Flare.PubSub, "user:#{user_id}")
@@ -136,7 +136,7 @@ global_keys    = Application.get_env(:flare, :global_keys, [])
 
 saved_assigns =
   user_id
-  |> Flare.UserState.get_all()
+  |> Flare.UserStateStore.get_all()
   |> Map.take(declared_names ++ global_keys)
         Flare.Logger.info(__MODULE__, "Restored assigns for #{user_id}: #{inspect(Map.keys(saved_assigns))}")
 
@@ -449,17 +449,26 @@ saved_assigns =
   # terminate — save state on every disconnect
   # ---------------------------------------------------------------------------
 
-  def terminate(reason, channel_socket) do
+    def terminate(reason, channel_socket) do
     Flare.Logger.info(__MODULE__, "Channel terminating: #{inspect(reason)}")
 
-    # Save full state on EVERY disconnect, including peer_closed.
-    # push_diff_and_commands only saves diffs when events fire — if the
-    # connection drops between events, the last in-memory state is lost
-    # without this save.
+    # Explicit mode (default): only global_keys are flushed here, because a global
+    # key assigned in mount/2 is never diffed. Everything else dies with the
+    # screen unless it was stored with put_user_state.
+    # auto_persist: true restores the old "save everything" behaviour.
     case channel_socket.assigns do
       %{flare_socket: %{user_id: user_id, assigns: assigns}} when not is_nil(user_id) ->
-        Flare.Logger.info(__MODULE__, "Saving state on terminate for #{user_id}: #{inspect(Map.keys(assigns))}")
-        Flare.UserState.save(user_id, assigns)
+        to_save =
+          if auto_persist?() do
+            assigns
+          else
+            Map.take(assigns, Application.get_env(:flare, :global_keys, []))
+          end
+
+        # UserState.save/2 ignores an empty map, so we never start a process
+        # just to store nothing.
+        Flare.UserStateStore.save(user_id, to_save)
+
       _ ->
         :ok
     end
@@ -470,6 +479,9 @@ saved_assigns =
   # ---------------------------------------------------------------------------
   # push_diff_and_directives — private
   # ---------------------------------------------------------------------------
+    # config :flare, auto_persist: true => old behaviour (cache every flare_ assign).
+  # Default false => only put_user_state/2,3 and global_keys reach the store.
+  defp auto_persist?, do: Application.get_env(:flare, :auto_persist, false)
 
   defp push_diff_and_directives(channel_socket, diff, directives) do
     flare_socket = channel_socket.assigns.flare_socket
@@ -480,7 +492,7 @@ saved_assigns =
 
     updated_channel_socket =
       unless Flare.Diff.empty?(global_diff) do
-        Flare.UserState.update(flare_socket.user_id, global_diff)
+        Flare.UserStateStore.update(flare_socket.user_id, global_diff)
         updated_assigns      = Map.merge(flare_socket.assigns, global_diff)
         updated_flare_socket = %{flare_socket | assigns: updated_assigns}
         assign(channel_socket, :flare_socket, updated_flare_socket)
@@ -488,8 +500,10 @@ saved_assigns =
         channel_socket
       end
 
-    unless Flare.Diff.empty?(screen_diff) do
-      Flare.UserState.save(flare_socket.user_id, screen_diff)
+    # Screen-local changes are NOT cached unless the developer asked for it
+    # (put_user_state) or enabled config :flare, auto_persist: true.
+    if auto_persist?() and not Flare.Diff.empty?(screen_diff) do
+      Flare.UserStateStore.save(flare_socket.user_id, screen_diff)
     end
 
     has_diff       = not Flare.Diff.empty?(screen_diff)

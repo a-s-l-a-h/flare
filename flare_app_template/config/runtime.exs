@@ -1,5 +1,14 @@
 import Config
 
+# Multi-node mode: off unless FLARE_DISTRIBUTED=true.
+config :flare, distributed: System.get_env("FLARE_DISTRIBUTED") == "true"
+
+# Every node must share the same JWT secret, so allow it from the environment
+# in any env (dev/test fall back to the placeholder in config.exs).
+if jwt = System.get_env("JWT_SECRET") do
+  config :flare_app_template, jwt_secret: jwt
+end
+
 # config/runtime.exs is executed for all environments, including
 # during releases. It is executed after compilation and before the
 # system starts, so it is typically used to load production configuration
@@ -35,6 +44,18 @@ if config_env() == :prod do
       environment variable SECRET_KEY_BASE is missing.
       You can generate one by calling: mix phx.gen.secret
       """
+
+  # Fail loudly if the JWT secret is missing, same as SECRET_KEY_BASE.
+  # Otherwise the placeholder from config.exs would be used and anyone could
+  # forge a valid token for any user.
+  jwt_secret =
+    System.get_env("JWT_SECRET") ||
+      raise """
+      environment variable JWT_SECRET is missing.
+      Generate one with: mix phx.gen.secret
+      """
+
+  config :flare_app_template, jwt_secret: jwt_secret
 
   host = System.get_env("PHX_HOST") || "example.com"
 

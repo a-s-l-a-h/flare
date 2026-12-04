@@ -444,13 +444,13 @@ Called once when a client joins the screen. Restore state and fetch any missing 
 
 ```elixir
 def mount(params, socket) do
-  # Previously cached flare_ values already in socket.assigns.
-  # Fetch anything not yet cached from your DB explicitly:
+  # The database is the source of truth: always read data that can change on
+  # another device here. UserState is only a cache (see put_user_state/3).
   user = MyApp.Accounts.get_user!(socket.user_id)
 
   socket = assign(socket,
-    flare_username: Map.get(socket.assigns, :flare_username, user.name),
-    flare_plan:     Map.get(socket.assigns, :flare_plan, user.plan)
+    flare_username: user.name,
+    flare_plan:     user.plan
   )
   {:ok, socket}
 end

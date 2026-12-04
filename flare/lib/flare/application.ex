@@ -62,7 +62,7 @@ defmodule Flare.Application do
           # Tracks who is currently connected to each "shared screen" topic
           # (screens that override topic/2). Must start after Flare.PubSub.
           Flare.Presence
-    ]
+    ] ++ distributed_children()
 
     # Step 2: Start supervisor tree.
     opts = [strategy: :one_for_one, name: Flare.Supervisor]
@@ -81,6 +81,20 @@ defmodule Flare.Application do
   # ---------------------------------------------------------------------------
   # Private
   # ---------------------------------------------------------------------------
+
+    # Only started when `config :flare, distributed: true`.
+  # The :pg scope is the cluster-wide membership list. The Janitor registers
+  # this node in it and cleans up stores this node stops owning.
+  defp distributed_children do
+    if Application.get_env(:flare, :distributed, false) do
+      [
+        %{id: :flare_pg, start: {:pg, :start_link, [Flare.UserStateStore.pg_scope()]}},
+        Flare.Janitor
+      ]
+    else
+      []
+    end
+  end
 
   defp warm_layout_cache do
     case Application.get_env(:flare, :router) do
