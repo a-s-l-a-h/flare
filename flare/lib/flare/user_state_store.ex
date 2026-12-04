@@ -21,7 +21,14 @@ defmodule Flare.UserStateStore do
     * the key is listed in `config :flare, global_keys: [...]`
       (those keys are also broadcast live to all of the user's open screens).
 
-  (`config :flare, auto_persist: true` restores the old "save everything" mode.)
+  On join, Flare restores ONLY `global_keys` into `socket.assigns`. Anything
+  else you stored with `put_user_state` is read back explicitly in `mount/2`:
+
+      def mount(_params, socket) do
+        user = Accounts.get_user!(socket.user_id)            # DB = fresh truth
+        tab  = get_user_state(socket, :flare_tab, "overview") # cache = nav memory
+        {:ok, assign(socket, flare_username: user.name, flare_tab: tab)}
+      end
 
   ## Rules for put_user_state (the contract between server and UI)
 

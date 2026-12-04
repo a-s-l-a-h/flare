@@ -303,11 +303,11 @@ defmodule MyApp.Welcome do
 
   @impl true
   def mount(_params, socket) do
-    # Previously cached flare_ values are already in socket.assigns.
-    # Fetch any additional data you need from your DB here explicitly.
+    # socket.assigns starts clean (only global_keys are pre-filled).
+    # Read the DB for real data; use get_user_state/3 for remembered UI values.
     {:ok, assign(socket,
-      flare_title:  Map.get(socket.assigns, :flare_title, "Welcome!"),
-      flare_clicks: Map.get(socket.assigns, :flare_clicks, 0)
+      flare_title:  "Welcome!",
+      flare_clicks: get_user_state(socket, :flare_clicks, 0)
     )}
   end
 

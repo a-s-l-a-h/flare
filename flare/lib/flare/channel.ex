@@ -128,17 +128,22 @@ defmodule Flare.Channel do
   # ---------------------------------------------------------------------------
 
   defp do_mount(screen_name, params, channel_socket, user_id, screen_module, router, client_hash) do
-        # Restore this user's own runtime state from their UserState GenServer.
-        # This is completely separate from the ETS layout cache.
-        # User state is never shared between users, never stored in ETS.
-        declared_names = Flare.Layout.declared_variable_names(screen_module, screen_name)
-global_keys    = Application.get_env(:flare, :global_keys, [])
+        # Explicit state: only global_keys are restored automatically (they must
+        # stay in sync across all of the user's screens). Everything else starts
+        # clean; a screen that wants remembered values asks for them itself in
+        # mount/2 with get_user_state/3. Skip the store lookup if no global keys.
+        global_keys = Application.get_env(:flare, :global_keys, [])
 
-saved_assigns =
-  user_id
-  |> Flare.UserStateStore.get_all()
-  |> Map.take(declared_names ++ global_keys)
-        Flare.Logger.info(__MODULE__, "Restored assigns for #{user_id}: #{inspect(Map.keys(saved_assigns))}")
+        saved_assigns =
+          if global_keys == [] do
+            %{}
+          else
+            user_id
+            |> Flare.UserStateStore.get_all()
+            |> Map.take(global_keys)
+          end
+
+        Flare.Logger.info(__MODULE__, "Restored global assigns for #{user_id}: #{inspect(Map.keys(saved_assigns))}")
 
         # ── Shared screen presence ───────────────────────────────────────────────
         # Only screens that override topic/2 are "shared screens" — many users
@@ -446,28 +451,21 @@ saved_assigns =
   end
 
   # ---------------------------------------------------------------------------
-  # terminate — save state on every disconnect
+  # terminate
   # ---------------------------------------------------------------------------
 
-    def terminate(reason, channel_socket) do
+  def terminate(reason, channel_socket) do
     Flare.Logger.info(__MODULE__, "Channel terminating: #{inspect(reason)}")
 
-    # Explicit mode (default): only global_keys are flushed here, because a global
-    # key assigned in mount/2 is never diffed. Everything else dies with the
-    # screen unless it was stored with put_user_state.
-    # auto_persist: true restores the old "save everything" behaviour.
+    # Only global_keys are flushed here, because a global key assigned in
+    # mount/2 is never diffed. Everything else dies with the screen unless it
+    # was stored with put_user_state/2,3.
+    # UserStateStore.save/2 ignores an empty map, so no process is started
+    # just to store nothing.
     case channel_socket.assigns do
       %{flare_socket: %{user_id: user_id, assigns: assigns}} when not is_nil(user_id) ->
-        to_save =
-          if auto_persist?() do
-            assigns
-          else
-            Map.take(assigns, Application.get_env(:flare, :global_keys, []))
-          end
-
-        # UserState.save/2 ignores an empty map, so we never start a process
-        # just to store nothing.
-        Flare.UserStateStore.save(user_id, to_save)
+        global_keys = Application.get_env(:flare, :global_keys, [])
+        Flare.UserStateStore.save(user_id, Map.take(assigns, global_keys))
 
       _ ->
         :ok
@@ -479,9 +477,6 @@ saved_assigns =
   # ---------------------------------------------------------------------------
   # push_diff_and_directives — private
   # ---------------------------------------------------------------------------
-    # config :flare, auto_persist: true => old behaviour (cache every flare_ assign).
-  # Default false => only put_user_state/2,3 and global_keys reach the store.
-  defp auto_persist?, do: Application.get_env(:flare, :auto_persist, false)
 
   defp push_diff_and_directives(channel_socket, diff, directives) do
     flare_socket = channel_socket.assigns.flare_socket
@@ -490,6 +485,8 @@ saved_assigns =
 
     {global_diff, screen_diff} = Flare.Diff.split(diff, global_keys)
 
+    # Global keys are saved + broadcast to all of this user's open screens.
+    # Screen-local changes are NOT stored (only put_user_state does that).
     updated_channel_socket =
       unless Flare.Diff.empty?(global_diff) do
         Flare.UserStateStore.update(flare_socket.user_id, global_diff)
@@ -499,12 +496,6 @@ saved_assigns =
       else
         channel_socket
       end
-
-    # Screen-local changes are NOT cached unless the developer asked for it
-    # (put_user_state) or enabled config :flare, auto_persist: true.
-    if auto_persist?() and not Flare.Diff.empty?(screen_diff) do
-      Flare.UserStateStore.save(flare_socket.user_id, screen_diff)
-    end
 
     has_diff       = not Flare.Diff.empty?(screen_diff)
     has_directives = length(directives) > 0
