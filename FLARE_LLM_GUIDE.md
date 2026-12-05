@@ -374,10 +374,12 @@ end
 | Function | Behavior |
 |---|---|
 | `put_user_state(socket, key, value)` / `put_user_state(socket, map)` | Validates, stores, **and assigns** on the socket. Returns the socket. |
-| `get_user_state(socket, key, default \\ nil)` | Reads one stored value. Never starts a process. |
-| `delete_user_state(socket, key_or_keys)` | Removes keys. Returns the socket. |
-| `clear_user_state(socket)` | Wipes the user's whole store (use on logout). Returns the socket. |
-| `user_state_keys(socket)` | Lists stored keys. |
+| `get_user_state(socket_or_id, key, default \\ nil)` | Reads one stored value. Never starts a process. |
+| `delete_user_state(socket_or_id, key_or_keys)` | Removes keys. Returns what you passed in. |
+| `clear_user_state(socket_or_id)` | Wipes the user's whole store (use on logout). Returns what you passed in. |
+| `user_state_keys(socket_or_id)` | Lists stored keys. |
+
+Argument rule: `put_user_state` requires the **socket** (it also assigns; passing a user_id raises a clear error, outside a screen use `Flare.sync_user_state/2`). The other four accept the socket **or** `socket.user_id`. Your own `core/` DB functions always take a plain `user_id`, never the socket.
 
 Rules (violations raise `ArgumentError`):
 - keys are atoms starting with `flare_`

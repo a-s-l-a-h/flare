@@ -68,11 +68,20 @@ defmodule Flare.UserStateStore do
   @pg_group :user_state_nodes
 
   # ===========================================================================
-  # 1. SCREEN API (takes a %Flare.Socket{}); imported by `use Flare.Screen`
+  # 1. SCREEN API; imported by `use Flare.Screen`
+  #
+  # Pass the socket inside a screen. Everything except put_user_state also
+  # accepts a plain user_id string, so `socket` vs `socket.user_id` can never
+  # be a mistake. put_user_state needs the socket because it assigns onto it.
   # ===========================================================================
 
-  @doc "Assigns the value on the socket AND stores it. Returns the socket."
-  def put_user_state(%Socket{} = socket, key, value) when is_atom(key),
+  @doc """
+  Assigns the value on the socket AND stores it. Returns the socket.
+
+  Needs the socket (it assigns). Outside a screen (no socket) use
+  `Flare.sync_user_state/2` instead.
+  """
+  def put_user_state(socket, key, value) when is_atom(key),
     do: put_user_state(socket, %{key => value})
 
   def put_user_state(%Socket{} = socket, changes) when is_map(changes) do
@@ -82,29 +91,39 @@ defmodule Flare.UserStateStore do
     Socket.assign(socket, Map.to_list(changes))
   end
 
-  @doc "Reads one stored value (or `default`). Never starts a process."
-  def get_user_state(%Socket{} = socket, key, default \\ nil) when is_atom(key) do
-    validate_key!(key)
-    socket.user_id |> get_all() |> Map.get(key, default)
+  def put_user_state(user_id, _changes) when is_binary(user_id) do
+    raise ArgumentError,
+          "put_user_state needs the socket (it also assigns the value). " <>
+            "Pass `socket`, not a user_id. Outside a screen use " <>
+            "Flare.sync_user_state(user_id, %{...})."
   end
 
-  @doc "Removes one key or a list of keys from the store. Returns the socket."
-  def delete_user_state(%Socket{} = socket, keys) do
+  @doc "Reads one stored value (or `default`). Accepts a socket or user_id. Never starts a process."
+  def get_user_state(socket_or_id, key, default \\ nil) when is_atom(key) do
+    validate_key!(key)
+    socket_or_id |> uid() |> get_all() |> Map.get(key, default)
+  end
+
+  @doc "Removes one key or a list of keys. Accepts a socket or user_id. Returns what you passed in."
+  def delete_user_state(socket_or_id, keys) do
     keys = List.wrap(keys)
     Enum.each(keys, &validate_key!/1)
-    invalidate(socket.user_id, keys)
-    socket
+    invalidate(uid(socket_or_id), keys)
+    socket_or_id
   end
 
-  @doc "Wipes this user's whole store (e.g. on logout). Returns the socket."
-  def clear_user_state(%Socket{} = socket) do
-    stop(socket.user_id)
-    socket
+  @doc "Wipes this user's whole store (e.g. on logout). Accepts a socket or user_id. Returns what you passed in."
+  def clear_user_state(socket_or_id) do
+    stop(uid(socket_or_id))
+    socket_or_id
   end
 
-  @doc "Lists the keys currently stored for this user."
-  def user_state_keys(%Socket{} = socket),
-    do: socket.user_id |> get_all() |> Map.keys()
+  @doc "Lists the keys currently stored for this user. Accepts a socket or user_id."
+  def user_state_keys(socket_or_id),
+    do: socket_or_id |> uid() |> get_all() |> Map.keys()
+
+  defp uid(%Socket{user_id: id}), do: id
+  defp uid(id) when is_binary(id), do: id
 
   defp validate!(changes) do
     Enum.each(changes, fn {key, value} ->
