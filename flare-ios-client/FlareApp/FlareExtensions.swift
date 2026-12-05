@@ -15,8 +15,8 @@ public final class FlareExtensions {
         ForceLogoutTask().register()
         HapticTask().register()
         ShowAlertTask().register()
-        ShowScaffoldTask().register()
-        HideScaffoldTask().register()
+        ShowDockTask().register()
+        HideDockTask().register()
         RetryConnectionTask().register()
     }
 

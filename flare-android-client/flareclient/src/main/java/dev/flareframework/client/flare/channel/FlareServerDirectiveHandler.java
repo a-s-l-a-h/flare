@@ -28,7 +28,7 @@ public final class FlareServerDirectiveHandler {
 
     /**
      * @param envelope             the full "init" or "patch" envelope JSON
-     * @param activity             the Activity, used for scaffold directives and haptics
+     * @param activity             the Activity, used for dock directives and haptics
      * @param navigateCallback     (screen, params) callback
      * @param storeTokenCallback   Consumer<String> — receives the token to persist
      * @param clearStorageCallback Runnable — logout / clear-storage
@@ -95,19 +95,13 @@ public final class FlareServerDirectiveHandler {
                     break;
                 }
 
-                case "hide_scaffold": {
-                    String region = directivePayload.optString("region", null);
-                    if (region != null) {
-                        activity.hideScaffold(region);
-                    }
+                case "hide_dock": {
+                    activity.hideDock();
                     break;
                 }
 
-                case "show_scaffold": {
-                    String region = directivePayload.optString("region", null);
-                    if (region != null) {
-                        activity.showScaffold(region);
-                    }
+                case "show_dock": {
+                    activity.showDock();
                     break;
                 }
 

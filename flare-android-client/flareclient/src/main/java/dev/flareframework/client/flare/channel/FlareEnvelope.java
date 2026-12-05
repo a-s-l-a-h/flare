@@ -22,6 +22,10 @@ public class FlareEnvelope {
     public JSONObject state;
     public List<VariableDef> variables;
 
+    // Dock visibility declared by the content screen's router option.
+    // true = show, false = hide, null = leave unchanged.
+    public Boolean dock = null;
+
     // ── LAYOUT HASH CACHE ────────────────────────────────────────────────
     // layoutHash:   server's hash of the static layout+variables (null if the
     //               screen has use_cache false or the server is an old version).
@@ -69,6 +73,7 @@ public class FlareEnvelope {
 
         env.state = json.optJSONObject("state");
         env.variables = parseVariables(json.optJSONArray("variables"));
+        env.dock = json.has("dock") && !json.isNull("dock") ? json.optBoolean("dock") : null;
         return env;
     }
 

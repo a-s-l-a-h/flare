@@ -39,14 +39,10 @@ public final class FlareServerDirectiveHandler {
                 clearStorage()
             case "haptic":
                 haptic(payload["style"] as? String ?? "success")
-            case "hide_scaffold":
-                if let region = payload["region"] as? String {
-                    viewController.hideScaffold(region)
-                }
-            case "show_scaffold":
-                if let region = payload["region"] as? String {
-                    viewController.showScaffold(region)
-                }
+            case "hide_dock":
+                viewController.hideDock()
+            case "show_dock":
+                viewController.showDock()
             default:
                 break
             }

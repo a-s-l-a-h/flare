@@ -39,8 +39,10 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
     private static let COLOR_BG_DARK  = UIColor(red: 14/255, green: 14/255, blue: 20/255, alpha: 1)
 
     private var contentMount: Mount!
-    private var persistentMounts = [String: Mount]()
-    private let ACTIVE_SCAFFOLD_REGIONS = ["dock"]
+    private var dockMount: Mount!
+    // What the current content screen / show_dock / hide_dock asked for. Overlay errors
+    // hide the dock temporarily and then restore THIS value.
+    private var dockDesiredVisible = true
 
     private var socket: PhoenixChannelClient.PhoenixSocket?
     public var wsUrl: String = ""
@@ -160,8 +162,10 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             mainStack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             mainStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
-            ambientIsland.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            ambientIsland.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            ambientIsland.topAnchor.constraint(equalTo: view.topAnchor),
+            ambientIsland.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            ambientIsland.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            ambientIsland.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             transitionOverlay.topAnchor.constraint(equalTo: view.topAnchor),
             transitionOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -185,18 +189,12 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         }
 
         contentMount = Mount(region: "content", container: flContent)
-        persistentMounts["dock"] = Mount(region: "dock", container: flDock)
+        dockMount = Mount(region: "dock", container: flDock)
 
         transitionOverlay.ambientIsland = ambientIsland
         transitionOverlay.onSignOut = { [weak self] in self?.clearStorage() }
-        transitionOverlay.onErrorShown = { [weak self] in
-            guard let self = self else { return }
-            self.ACTIVE_SCAFFOLD_REGIONS.forEach { self.hideScaffold($0) }
-        }
-        transitionOverlay.onErrorHidden = { [weak self] in
-            guard let self = self else { return }
-            self.ACTIVE_SCAFFOLD_REGIONS.forEach { self.showScaffold($0) }
-        }
+        transitionOverlay.onErrorShown = { [weak self] in self?.suspendDock() }
+        transitionOverlay.onErrorHidden = { [weak self] in self?.restoreDock() }
 
         updateResponsiveDockLayout()
         ambientIsland.setupInitialHeroState()
@@ -270,13 +268,11 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         )
         contentMount.divKitComponents = divKitComponents
 
-        for (region, m) in persistentMounts {
-            m.divKitComponents = DivKitComponents(
-                divCustomBlockFactory: customBlockFactory,
-                urlHandler: FlareDivActionHandler(callback: self, region: region),
-                variablesStorage: variablesStorage
-            )
-        }
+        dockMount.divKitComponents = DivKitComponents(
+            divCustomBlockFactory: customBlockFactory,
+            urlHandler: FlareDivActionHandler(callback: self, region: "dock"),
+            variablesStorage: variablesStorage
+        )
 
         let pluginContext = PluginContextImpl(controller: self)
         clientPluginEngine = FlareClientPluginEngine(
@@ -284,13 +280,13 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             context: pluginContext,
             livenessCheck: { [weak self] screenName in
                 guard let self = self else { return false }
-                return screenName == self.contentMount.screenName || self.persistentMounts[screenName] != nil
+                return screenName == self.contentMount.screenName || screenName == self.dockMount.screenName
             },
             actionFirer: { [weak self] actionName, originScreen in
                 guard let self = self else { return }
                 var target = self.contentMount!
-                if let origin = originScreen, origin != self.contentMount.screenName, let m = self.persistentMounts[origin] {
-                    target = m
+                if let origin = originScreen, origin != self.contentMount.screenName, origin == self.dockMount.screenName {
+                    target = self.dockMount
                 }
                 self.handleResolvedAction(eventType: actionName, payload: ["flare_action": actionName], sourceMount: target)
             },
@@ -323,7 +319,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.reconnectFailureStreak = 0
-                self.joinPersistentScreens()
+                self.joinDock()
                 if self.transitionOverlay.isVisible && self.hasEverLoadedContent {
                     self.retryCurrentScreen()
                 } else if self.transitionOverlay.isVisible {
@@ -418,20 +414,17 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         isClosing = true
         contentMount.channel?.leave()
         contentMount.channel = nil
-        for (_, m) in persistentMounts {
-            m.channel?.leave()
-            m.channel = nil
-        }
+        dockMount.channel?.leave()
+        dockMount.channel = nil
         socket?.shutdown()
         socket = nil
         dismiss(animated: true)
     }
 
-    private func joinPersistentScreens() {
-        for (region, m) in persistentMounts {
-            if m.channel == nil || m.channel!.isClosed {
-                joinChannel(mount: m, screenName: region, params: nil)
-            }
+    /// Joins "flare:dock" once per socket (and again after reconnect / token rebuild).
+    private func joinDock() {
+        if dockMount.channel == nil || dockMount.channel!.isClosed {
+            joinChannel(mount: dockMount, screenName: "dock", params: nil)
         }
     }
 
@@ -478,7 +471,11 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
     }
 
     private func lookupMount(_ region: String) -> Mount? {
-        return region == "content" ? contentMount : persistentMounts[region]
+        switch region {
+        case "content": return contentMount
+        case "dock": return dockMount
+        default: return nil
+        }
     }
 
     // MARK: - Server messages
@@ -543,8 +540,8 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         registerActionPendingVars(layoutJson: layout, commit: false)
         commitVariables(triggerUpdate: true)
 
-        if region == "content", let scaffold = parsed.scaffold {
-            applyScaffold(scaffold)
+        if region == "content", let dockVisible = parsed.dock {
+            setDockVisible(dockVisible)
         }
 
         // Step 3: render. We deliberately do NOT inject card["variables"] — that creates
@@ -709,13 +706,11 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
     private func findMount(region: String?, view: UIView?) -> Mount {
         if let region = region {
             if region == "content" { return contentMount }
-            if let m = persistentMounts[region] { return m }
+            if region == "dock" { return dockMount }
         }
         guard let view = view else { return contentMount }
-        for (_, m) in persistentMounts {
-            if let divView = m.divView, view === divView || view.isDescendant(of: divView) { return m }
-            if view.isDescendant(of: m.container) { return m }
-        }
+        if let divView = dockMount.divView, view === divView || view.isDescendant(of: divView) { return dockMount }
+        if view.isDescendant(of: dockMount.container) { return dockMount }
         return contentMount
     }
 
@@ -751,7 +746,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             let newColor = next ? Self.COLOR_BG_DARK : Self.COLOR_BG_LIGHT
             view.backgroundColor = newColor
             contentMount.container.backgroundColor = newColor
-            persistentMounts["dock"]?.container.backgroundColor = next ? Self.COLOR_BAR_DARK : Self.COLOR_BAR_LIGHT
+            dockMount.container.backgroundColor = next ? Self.COLOR_BAR_DARK : Self.COLOR_BAR_LIGHT
             bottomSafeAreaFill.backgroundColor = next ? Self.COLOR_BAR_DARK : Self.COLOR_BAR_LIGHT
             return
         }
@@ -790,28 +785,24 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             }
     }
 
-    // MARK: - Scaffold
+        // MARK: - Dock visibility
 
-    public func applyScaffold(_ list: [String]) {
-        let set = Set(list)
-        UIView.animate(withDuration: 0.25) {
-            for r in self.ACTIVE_SCAFFOLD_REGIONS {
-                self.persistentMounts[r]?.container.isHidden = !set.contains(r)
-            }
-            self.view.layoutIfNeeded()
-        }
+    /// Wanted visibility from router `dock:`, show_dock/hide_dock directives and tasks.
+    public func setDockVisible(_ visible: Bool) {
+        dockDesiredVisible = visible
+        applyDockHidden(!visible)
     }
 
-    public func showScaffold(_ region: String) {
-        UIView.animate(withDuration: 0.25) {
-            self.persistentMounts[region]?.container.isHidden = false
-            self.view.layoutIfNeeded()
-        }
-    }
+    public func showDock() { setDockVisible(true) }
+    public func hideDock() { setDockVisible(false) }
 
-    public func hideScaffold(_ region: String) {
+    // Overlay error states: hide temporarily, then restore what the screen wanted.
+    private func suspendDock() { applyDockHidden(true) }
+    private func restoreDock() { applyDockHidden(!dockDesiredVisible) }
+
+    private func applyDockHidden(_ hidden: Bool) {
         UIView.animate(withDuration: 0.25) {
-            self.persistentMounts[region]?.container.isHidden = true
+            self.dockMount.container.isHidden = hidden
             self.view.layoutIfNeeded()
         }
     }
@@ -828,10 +819,8 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
                 chan.leave()
                 contentMount.channel = nil
             }
-            for (_, m) in persistentMounts {
-                m.channel?.leave()
-                m.channel = nil
-            }
+            dockMount.channel?.leave()
+            dockMount.channel = nil
             socket?.shutdown()
             socket = nil
 
@@ -1003,7 +992,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
 
     private func clearAllPendingActions() {
         clearPendingForMount(contentMount)
-        for (_, m) in persistentMounts { clearPendingForMount(m) }
+        clearPendingForMount(dockMount)
         updateVariable(name: Self.PENDING_VAR, value: false)
     }
 
@@ -1069,7 +1058,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
                 showScreenErrorFallback(mount: contentMount, message: "Could not load screen: \(screenName)", onRetry: { [weak self] in self?.retryCurrentScreen() })
             }
         } else {
-            persistentMounts[region]?.container.isHidden = true
+            dockMount.container.isHidden = true
         }
     }
 

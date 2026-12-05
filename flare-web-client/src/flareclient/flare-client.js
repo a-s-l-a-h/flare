@@ -231,14 +231,12 @@ export class FlareClient {
     this.token        = config.token;
     this.entryScreen  = config.entryScreen || "home";
 
-    // Defines screens that stay mounted perpetually (like nav bars).
-    this.persistentScreens = config.persistentScreens || [];
-
-    // Subset of persistentScreens region names that participate in per-screen
-    // scaffold visibility (bottom_bar, top_bar, drawer, end_drawer). Regions
-    // NOT in this list (e.g. "overlay") are persistent but exempt from
-    // scaffold toggling — they self-govern their own visibility instead.
-    this.scaffoldRegions = config.scaffoldRegions || [];
+    // The persistent dock screen (bottom bar on compact, left sidebar on wide).
+    // null disables the dock entirely.
+    this.dockScreen = config.dockScreen !== undefined ? config.dockScreen : "dock";
+    this.dockMount = null;          // created when joining the dock against #flare-dock
+    this._dockDesired = true;       // what router dock:/show_dock/hide_dock asked for
+    this._dockBroken = false;       // true if joining flare:dock failed
 
     this.socket = null;
     this.hasEverLoadedContent = false;
@@ -246,14 +244,17 @@ export class FlareClient {
 
     // "content" is the primary mount that navigateTo() swaps out.
     this.content = this._makeMount(config.rootEl, null);
-    this.regions = {};
 
     // Mirrors Android's TransitionOverlayView.
     this.transitionOverlay = new TransitionOverlay();
+    // Error card / connection-lost screen covers the dock: hide it, restore afterwards
+    // (restores what the screen wanted, so a dock:false screen stays hidden).
     this.transitionOverlay.setOnErrorVisibilityListener(
-      () => this.scaffoldRegions.forEach(r => this._setScaffoldVisible(r, false)),
-      () => this.scaffoldRegions.forEach(r => this._setScaffoldVisible(r, true))
+      () => this._applyDock(false),
+      () => this._applyDock(this._dockDesired)
     );
+    // Boot choreography: island starts centered, then flies to the top-right dock.
+    AmbientIsland.setupInitialHeroState();
 
     // Set right before we intentionally call socket.disconnect() (logout),
     // so the onClose handler below knows not to show a "reconnecting" error
@@ -368,7 +369,7 @@ export class FlareClient {
     this.socket.onOpen(() => {
       this.log("✅ WebSocket connected");
       this.reconnectFailureStreak = 0;
-      this._joinPersistentScreens();
+      this._joinDock();
 
       if (this.transitionOverlay.isVisible() && this.hasEverLoadedContent) {
         this.log("Socket reconnected — retrying silently, overlay stays as-is");
@@ -408,21 +409,23 @@ export class FlareClient {
   // channels are never left by navigateTo(); only _handleAuthFailure() tears
   // them down (on logout / session expiry).
   // ---------------------------------------------------------------------------
-  _joinPersistentScreens() {
-    this.persistentScreens.forEach(({ screen, region }) => {
-      const el = document.getElementById(`flare-${region}`);
-      if (!el) {
-        console.warn(`[Flare] No container for region "${region}" — expected id="flare-${region}" in index.html`);
-        return;
-      }
-      
-      const mount = this._makeMount(el, screen);
-      this.regions[region] = mount;
-      
-      // No spinner for persistent regions — avoids a jarring flash in UI elements like 
-      // a 64px bottom bar when the page first loads.
-      this._joinChannel(mount, screen, {});
-    });
+    // ---------------------------------------------------------------------------
+  // _joinDock — joins "flare:dock" once; never left by navigateTo(). On socket
+  // reconnect an errored channel rejoins itself, so we only create a channel when
+  // there is none or it is closed. Left on logout by _handleAuthFailure().
+  // ---------------------------------------------------------------------------
+  _joinDock() {
+    if (!this.dockScreen) return;
+    const el = document.getElementById("flare-dock");
+    if (!el) {
+      console.warn('[Flare] No dock container — expected id="flare-dock" in index.html');
+      return;
+    }
+    if (!this.dockMount) this.dockMount = this._makeMount(el, this.dockScreen);
+    const ch = this.dockMount.channel;
+    if (ch && ch.state !== "closed") return; // joined / joining / errored: auto-rejoins
+    this._dockBroken = false;
+    this._joinChannel(this.dockMount, this.dockScreen, {});
   }
 
   // Reads current browser URL, dynamically returns which screen to show
@@ -678,11 +681,9 @@ export class FlareClient {
     if (envelope.directives) {
       envelope.directives.forEach(d => executeDirective(d, this));
     }
-    // Apply this screen's declared scaffold visibility (only meaningful for
-    // the primary content mount — persistent regions never carry a "scaffold"
-    // field on their own init).
-    if (mount === this.content && envelope.scaffold) {
-      this._applyScaffold(envelope.scaffold);
+    // dock: true | false from the router; omitted = leave dock visibility unchanged.
+    if (mount === this.content && typeof envelope.dock === "boolean") {
+      this._setDockVisible(envelope.dock);
     }
 
     // Handle both { card: {...} } and bare card JSON (DivKit accepts both)
@@ -715,6 +716,7 @@ export class FlareClient {
       this.reconnectFailureStreak = 0;
       oldChildren.forEach(child => child.remove());
       this.transitionOverlay.hide();
+      AmbientIsland.flyToTop(); // no-op unless the boot hero is still centered
     } else {
       // Persistent regions: unchanged, immediate render, no overlay/slide.
       mount.el.innerHTML = "";
@@ -1034,9 +1036,9 @@ export class FlareClient {
    */
   _fireFollowupAction(actionName, screenName) {
     let targetMount = this.content;
-    if (screenName && screenName !== this.content.screenName) {
-      const region = Object.values(this.regions).find(m => m.screenName === screenName);
-      if (region) targetMount = region;
+    if (screenName && screenName !== this.content.screenName
+        && this.dockMount && this.dockMount.screenName === screenName) {
+      targetMount = this.dockMount;
     }
     this._handleAction(
       { url: `flare://action?flare_action=${encodeURIComponent(actionName)}` },
@@ -1048,7 +1050,7 @@ export class FlareClient {
   _isMountStillLive(screenName) {
     if (!screenName) return true; // no origin recorded — treat as still-live rather than dropping.
     if (this.content.screenName === screenName) return true;
-    return Object.values(this.regions).some(m => m.screenName === screenName);
+    return !!this.dockMount && this.dockMount.screenName === screenName;
   }
 
   /** Derives the current API base HTTP URL the same way the client derives its own WebSocket URL. */
@@ -1090,25 +1092,19 @@ export class FlareClient {
   // in scaffoldRegions but NOT in scaffoldList are hidden; everything else
   // (e.g. "overlay") is left untouched.
   // ---------------------------------------------------------------------------
-  _applyScaffold(scaffoldList) {
-    const visible = new Set(scaffoldList);
-    this.scaffoldRegions.forEach(region => {
-      const mount = this.regions[region];
-      if (mount) {
-        mount.el.style.display = visible.has(region) ? "" : "none";
-      }
-    });
+  // ---------------------------------------------------------------------------
+  // Dock visibility. _setDockVisible records what the screen / directive / task
+  // wants. _applyDock only changes the DOM (also used by the error overlay).
+  // ---------------------------------------------------------------------------
+  _setDockVisible(isVisible) {
+    this._dockDesired = !!isVisible;
+    this._applyDock(this._dockDesired);
   }
 
-  // One-off runtime override for a single region, used by the
-  // show_scaffold / hide_scaffold commands.
-  _setScaffoldVisible(region, isVisible) {
-    const mount = this.regions[region];
-    if (mount) {
-      mount.el.style.display = isVisible ? "" : "none";
-    } else {
-      console.warn(`[Flare] show_scaffold/hide_scaffold: unknown region "${region}"`);
-    }
+  _applyDock(show) {
+    const el = document.getElementById("flare-dock");
+    if (!el) return;
+    el.style.display = show && !this._dockBroken ? "" : "none";
   }
 
   // ---------------------------------------------------------------------------
@@ -1165,6 +1161,7 @@ export class FlareClient {
   }
 
   _showConnectionLostFallback(message) {
+    AmbientIsland.flyToTop();
     try {
       if (!this.transitionOverlay.connectionLostEl) throw new Error("no #flare-transition-connection-lost element");
       this._renderFallback(this.transitionOverlay.connectionLostEl, connectionLostScreenJson, "local_connection_lost_message", message);
@@ -1176,6 +1173,7 @@ export class FlareClient {
   }
 
   _showScreenErrorFallback(mount, message) {
+    AmbientIsland.flyToTop();
     try {
       this._renderFallback(mount.el, screenErrorScreenJson, "local_screen_error_message", message);
     } catch (e) {
@@ -1229,8 +1227,11 @@ export class FlareClient {
   // full error message doesn't fit and looks broken. Instead we just hide
   // that one region — the rest of the app (content + other regions) keeps
   // working normally. Devs will still see the console.error from the caller.
+    // If the dock fails to join (non-auth error) hide it instead of blocking the
+  // content screen. The dock keeps its own pendingActions, independent of content.
   _hideBrokenRegion(mount) {
     mount.el.innerHTML = "";
+    if (mount === this.dockMount) this._dockBroken = true;
     mount.el.style.display = "none";
   }
 
@@ -1416,13 +1417,11 @@ export class FlareClient {
       this.content.channel = null;
     }
 
-    // Tear down persistent regions
-    Object.values(this.regions).forEach(mount => {
-      if (mount.channel) {
-        mount.channel.leave();
-        mount.channel = null;
-      }
-    });
+    // Tear down the dock
+    if (this.dockMount && this.dockMount.channel) {
+      this.dockMount.channel.leave();
+      this.dockMount.channel = null;
+    }
 
     if (this.socket) {
       this._intentionalDisconnect = true;

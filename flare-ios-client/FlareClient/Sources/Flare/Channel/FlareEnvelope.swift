@@ -5,7 +5,7 @@ public struct FlareEnvelope {
     public var layout: [String: Any]?
     public var state: [String: Any]?
     public var variables: [VariableDef] = []
-    public var scaffold: [String]?
+    public var dock: Bool?
     public var layoutHash: String?
     public var layoutCached: Bool = false
 
@@ -36,9 +36,7 @@ public struct FlareEnvelope {
         env.state = json["state"] as? [String: Any]
         env.variables = parseVariables(json["variables"] as? [[String: Any]])
 
-        if let scaffoldArr = json["scaffold"] as? [String] {
-            env.scaffold = scaffoldArr
-        }
+        env.dock = json["dock"] as? Bool
         return env
     }
 

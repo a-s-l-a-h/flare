@@ -52,27 +52,23 @@ public final class ShowAlertTask: FlareClientTask {
     }
 }
 
-public final class ShowScaffoldTask: FlareClientTask {
-    public static let ID = "show_scaffold"
+public final class ShowDockTask: FlareClientTask {
+    public static let ID = "show_dock"
     public var id: String { return Self.ID }
     public init() {}
 
     public func execute(host: UIViewController?, params: [String: Any]) {
-        if let region = params["region"] as? String {
-            (host as? FlareClientViewController)?.showScaffold(region)
-        }
+        (host as? FlareClientViewController)?.showDock()
     }
 }
 
-public final class HideScaffoldTask: FlareClientTask {
-    public static let ID = "hide_scaffold"
+public final class HideDockTask: FlareClientTask {
+    public static let ID = "hide_dock"
     public var id: String { return Self.ID }
     public init() {}
 
     public func execute(host: UIViewController?, params: [String: Any]) {
-        if let region = params["region"] as? String {
-            (host as? FlareClientViewController)?.hideScaffold(region)
-        }
+        (host as? FlareClientViewController)?.hideDock()
     }
 }
 

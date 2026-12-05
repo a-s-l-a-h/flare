@@ -7,8 +7,8 @@ import { OpenBrowserTask } from "../flareclient-extensions-builtin/tasks/open-br
 import { ForceLogoutTask } from "../flareclient-extensions-builtin/tasks/force-logout/force-logout-task.js";
 import { HapticTask } from "../flareclient-extensions-builtin/tasks/haptic/haptic-task.js";
 import { ShowAlertTask } from "../flareclient-extensions-builtin/tasks/show-alert/show-alert-task.js";
-import { ShowScaffoldTask } from "../flareclient-extensions-builtin/tasks/show-scaffold/show-scaffold-task.js";
-import { HideScaffoldTask } from "../flareclient-extensions-builtin/tasks/hide-scaffold/hide-scaffold-task.js";
+import { ShowDockTask } from "../flareclient-extensions-builtin/tasks/show-dock/show-dock-task.js";
+import { HideDockTask } from "../flareclient-extensions-builtin/tasks/hide-dock/hide-dock-task.js";
 import { RetryConnectionTask } from "../flareclient-extensions-builtin/tasks/retry-connection/retry-connection-task.js";
 
 function registerBuiltInTasks() {
@@ -16,8 +16,8 @@ function registerBuiltInTasks() {
   registerClientTask(ForceLogoutTask);
   registerClientTask(HapticTask);
   registerClientTask(ShowAlertTask);
-  registerClientTask(ShowScaffoldTask);
-  registerClientTask(HideScaffoldTask);
+  registerClientTask(ShowDockTask);
+  registerClientTask(HideDockTask);
   registerClientTask(RetryConnectionTask);
 }
 

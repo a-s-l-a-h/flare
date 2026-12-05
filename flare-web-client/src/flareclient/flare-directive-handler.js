@@ -47,12 +47,12 @@ export function executeDirective(directive, client) {
       if (navigator.vibrate) navigator.vibrate(50);
       break;
 
-    case "hide_scaffold":
-      client._setScaffoldVisible(directive.payload.region, false);
+    case "hide_dock":
+      client._setDockVisible(false);
       break;
 
-    case "show_scaffold":
-      client._setScaffoldVisible(directive.payload.region, true);
+    case "show_dock":
+      client._setDockVisible(true);
       break;
 
     default:

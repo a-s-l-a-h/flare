@@ -75,8 +75,8 @@ Clients  flare-web-client/  flare-android-client/  flare-ios-client/
 
 | Event | Dir | Payload |
 |---|---|---|
-| `init` (full) | S→C | `{"screen","state":{ALL assigns},"layout_hash"?,"layout":{card…},"variables":[…],"scaffold"?:[…]}` |
-| `init` (cache hit) | S→C | `{"screen","state":{ALL assigns},"layout_cached":true,"layout_hash","scaffold"?:[…]}` (**no** `layout`, **no** `variables`) |
+| `init` (full) | S→C | `{"screen","state":{ALL assigns},"layout_hash"?,"layout":{card…},"variables":[…],"dock"?:true|false}` |
+| `init` (cache hit) | S→C | `{"screen","state":{ALL assigns},"layout_cached":true,"layout_hash","dock"?:true|false}` (**no** `layout`, **no** `variables`) |
 | `patch` | S→C | `{"screen","state":{changed},"directives"?:[{"type","payload"}]}` |
 | `layout_update` | S→C | `{"screen","layout","variables","layout_hash"?}` (no `state`) |
 | `event` | C→S | `{"screen","type":"<flare_action>","payload":{…}}` |
@@ -217,7 +217,7 @@ end
 | `store_login_token(socket, token)` | Persists token. Android/iOS rebuild the socket only if no token was stored before. |
 | `clear_login_token(socket)` | Clears token, returns to login (Web reload `/`, Android `finish()`, iOS dismiss). Logout. |
 | `haptic(socket, style \\ :success)` | `:success :warning :error :light :medium :heavy`. Web directive vibrates 50 ms regardless of style. |
-| `hide_scaffold(socket, region)` / `show_scaffold(socket, region)` | Runtime override — hides/shows one scaffold region (e.g. `:dock`) without changing the screen's declared default in the router. |
+| `hide_dock(socket)` / `show_dock(socket)` | Runtime override of dock visibility (does not change the router default). |
 
 Directives run **after** state is applied, in order, inside `patch`.
 
@@ -237,12 +237,8 @@ end
 ```
 `config :flare, router: MyApp.FlareApp.FlareRouter`.
 
-- `dock:` / `scaffold:` visibility resolution (`Flare.Channel`):
-  - `dock: true` sends `["dock"]` (show dock); `dock: false` sends `[]` (hide dock).
-  - `scaffold: [...]` is still honored for backward compatibility (sent in `init` as string list).
-  - Omitting both sends `nil` (client leaves scaffold/dock visibility untouched).
+- `dock:` visibility resolution (`Flare.Channel`): `dock: true` sends `"dock": true` in `init` (show dock). `dock: false` sends `"dock": false` (hide dock, content uses full screen). Omitted sends nothing (client leaves dock visibility untouched).
 - `roles:` needs `config :flare, role_resolver: {Mod, :fun, 1}`; check is `resolved_role in roles` → match types exactly (template `User.get_role/1` returns **strings**). Missing resolver → denied (fail-closed).
-- `region:` is optional metadata only; a region is real only if the **client** mounts it (§9).
 - Joining an unregistered screen crashes the join. Register every screen.
 
 ### 3.5 `Flare` public API
@@ -466,7 +462,7 @@ Unknown `flare://` hosts ignored.
 | `force_logout` | – |
 | `haptic` | `style` |
 | `show_alert` | `title`, `message`, `button` (Android/iOS) |
-| `show_scaffold` / `hide_scaffold` | `region` |
+| `show_dock` / `hide_dock` | – |
 | `retry_connection` | – |
 
 ```json
@@ -600,14 +596,14 @@ def handle_info(_m, socket), do: {:noreply, socket}
 - Clients keep a **content mount** + the persistent **`dock` mount** (own channel, view, pending set each), sharing **one** DivKit variable store.
 - Persistent regions are joined once at socket open (params `{}`) and never left. `navigate` only affects content.
 - **Responsive `content` + `dock` layout (all three platforms):**
-  - **Web (`index.html` + `flare-client.js`):** `#flare-root` + `#flare-dock` inside `#flare-app`; `persistentScreens: [{ screen: "dock", region: "dock" }]`, `scaffoldRegions: ["dock"]`. At `@media (min-width: 768px)`, `#flare-app` switches from `column` to `row` and `#flare-dock` becomes a `96px`-wide, `100%`-tall left sidebar (`order: 0`). `window.matchMedia("(min-width: 768px)")` drives `local_wide_screen`.
-  - **Android (`FlareClientActivity.java` + `activity_flare_client.xml`):** `persistentMounts.put("dock", new Mount("dock", flDock))`, `SCAFFOLD_REGIONS = Arrays.asList("dock")`. `wideDock` reads `R.bool.flare_wide_dock` (`layout/activity_flare_client.xml` for bottom dock; `layout-sw600dp/` + `values-sw600dp/` for 96dp left sidebar) and sets `local_wide_screen`. System-bar insets adapt automatically (phone: `flDock` owns bottom inset; tablet: `flContent` owns bottom inset, `flDock` owns left/top/bottom).
-  - **iOS (`FlareClientViewController.swift`):** `flContent` + `flDock` in `mainStack`, `persistentMounts["dock"]`, `ACTIVE_SCAFFOLD_REGIONS = ["dock"]`. `isWideScreen` (`traitCollection.horizontalSizeClass == .regular`) toggles `updateResponsiveDockLayout()` between bottom dock (`height >= 64`, `.defaultHigh`) and left sidebar (`width == 96`, `.defaultHigh`), updates `local_wide_screen` on `traitCollectionDidChange`, and hides `bottomSafeAreaFill` when wide or hidden.
+  - **Web (`index.html` + `flare-client.js`):** `#flare-root` + `#flare-dock` inside `#flare-app`; `dockScreen: "dock"`. At `@media (min-width: 768px)`, `#flare-app` switches from `column` to `row` and `#flare-dock` becomes a `96px`-wide, `100%`-tall left sidebar (`order: 0`). `window.matchMedia("(min-width: 768px)")` drives `local_wide_screen`.
+  - **Android (`FlareClientActivity.java` + `activity_flare_client.xml`):** `dockMount = new Mount("dock", flDock)`. `wideDock` reads `R.bool.flare_wide_dock` (`layout/activity_flare_client.xml` for bottom dock; `layout-sw600dp/` + `values-sw600dp/` for 96dp left sidebar) and sets `local_wide_screen`. System-bar insets adapt automatically (phone: `flDock` owns bottom inset; tablet: `flContent` owns bottom inset, `flDock` owns left/top/bottom).
+  - **iOS (`FlareClientViewController.swift`):** `flContent` + `flDock` in `mainStack`, `dockMount`. `isWideScreen` (`traitCollection.horizontalSizeClass == .regular`) toggles `updateResponsiveDockLayout()` between bottom dock (`height >= 64`, `.defaultHigh`) and left sidebar (`width == 96`, `.defaultHigh`), updates `local_wide_screen` on `traitCollectionDidChange`, and hides `bottomSafeAreaFill` when wide or hidden.
 - All three clients paint the dock container background (`#ffffff` light / `#1c1c2e` dark, synced both at startup and on `toggle_dark_mode`) so the sidebar fills full height even though `dock.json` root uses `wrap_content` height.
-- More persistent regions = more channels/memory. To add additional persistent regions beyond `dock`, you must update the router, Web `index.html`, Android `FlareClientActivity` + `activity_flare_client.xml`, and iOS `FlareClientViewController.setupUI()` + `ACTIVE_SCAFFOLD_REGIONS`.
+- The framework has exactly two mounts, content and dock; there is no region abstraction.
 - **Ambient Island & Transition Overlay (built into all three clients):**
   - All three clients render a two-marble "rubber bumper" `AmbientIsland` (`90` idle / `156` active × `34` capsule inside a `156×40` viewport, `4dp/pt/px` top offset; Android/iOS expose `setupInitialHeroState()`, `flyToTop()`, `setLoading(boolean)`; Web exposes `setLoading(bool)`).
-  - `TransitionOverlay` tracks `errorVisible` on all three clients so scaffold visibility is only restored on hide if an error or connection-lost state actually hid it.
+  - `TransitionOverlay` tracks `errorVisible` on all three clients so the dock (restoring the screen's own `dock:` value, not blindly showing it) is only restored on hide if an error or connection-lost state actually hid it.
 - **Template dock:**
 ```elixir
 defmodule MyApp.FlareApp.Dock do
@@ -831,7 +827,7 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, dock: true`
 
 ## 12. Behaviors of the current clients (verified in source)
 
-1. **Dock visibility (`dock:` / `hide_scaffold`).** `TransitionOverlay` tracks `errorVisible` on Web, Android, and iOS so `hide()` / `_doHide()` only restores `dock` (and any configured `scaffoldRegions`) if an error card or connection-lost fallback actually hid it. `dock: false` in the router and `hide_scaffold(:dock)` work cleanly across navigations.
+1. **Dock visibility (`dock:` / `hide_dock`).** `TransitionOverlay` tracks `errorVisible` on Web, Android, and iOS so `hide()` / `_doHide()` only restores the dock to the screen's wanted state if an error card or connection-lost fallback actually hid it. `dock: false` in the router and `hide_dock(socket)` work cleanly across navigations.
 2. **Web native panes get `paneContext = null`** (registered before `FlareClient` initializes the registry).
 3. **Android ignores DivKit `templates`.**
 4. **Android `layout_update` doesn't register new variables** (re-render only). Web and iOS keep values and register only brand-new variables.
@@ -847,7 +843,7 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, dock: true`
 14. **URL entry:** Web path `/<screen>` + `?k=v` → join params (`/` = `home`). Android/iOS dev client: typed URL path/query → entry screen/params.
 15. **iOS action handler reads the URL only:** no `payload` support at all; plugin params and `expect_fields` come from URL query (`expect_fields` comma list). Action name falls back through `flare_action`, `action`, `type`, `name`, then URL path — still always write `flare_action`.
 16. **iOS back navigation:** left-edge swipe = back; empty back stack closes (dismisses) the Flare screen.
-17. **iOS scaffold & regions:** only `dock` is wired (§9).
+17. **iOS:** only the `dock` mount exists (§9).
 18. **Layout cache:** identical semantics on all three clients (§1.1). Web persists in `localStorage` (quota failures silently fall back to RAM).
 19. **iOS min target iOS 14, ATS allows arbitrary loads** (HTTP dev servers OK); Android `usesCleartextTraffic="true"`. Tighten both for production.
 20. **Android emulator host** is `10.0.2.2`; iOS simulator uses `localhost`.
@@ -863,7 +859,7 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, dock: true`
 - README claim that demo credentials bypass the DB: outdated (template uses `users`/`identities`).
 - `flare_demo`/`FlareDemo.AuthController` in older docs: use the template's `AuthController`.
 - Main README "iOS client not yet implemented": outdated — `flare-ios-client/` exists.
-- Any older doc mentioning `scaffold/`, `bottom_bar`, `top_bar`, `drawer`, `end_drawer`, `overlay`, `flare_overlay_visible`, `open_drawer`/`close_drawer`/`open_end_drawer`/`close_end_drawer`, `local_drawer_open`/`local_end_drawer_open`, or `scaffold/README.md` (`com.example.flare_android_client.TransitionOverlayView` → real `dev.flareframework.client.TransitionOverlayView`) is outdated — those regions and drawer intercepts were replaced by `dock`.
+- Any older doc mentioning `bottom_bar`, `top_bar`, `drawer`, `end_drawer`, `overlay`, `flare_overlay_visible`, `open_drawer`/`close_drawer`/`open_end_drawer`/`close_end_drawer`, `local_drawer_open`/`local_end_drawer_open`, `hide_scaffold`, `show_scaffold`, `scaffold:`, or `com.example.flare_android_client.TransitionOverlayView` (real: `dev.flareframework.client.TransitionOverlayView`) is outdated — those regions, drawer intercepts, and names were replaced by `dock`, `hide_dock`, `show_dock`, and `dock:`.
 - `Flare_Client_Local_Engine_Protocol.md` file-layout section (§16) lists old paths (`flare/plugin/…`, `src/js/…`) and `FlareCommandHandler`; real: `dev/flareframework/client/flare/{plugin,task,export,nativepane,channel,cache}/…`, `src/flareclient/…`, `FlareServerDirectiveHandler`. Its `expect_fields` description predates the iOS URL variant (§5.4 C).
 - `config :flare, endpoint:` in template config is unused.
 - Client comments saying "server issues a guest token on first connect" are outdated; token-less connects are rejected.
@@ -907,8 +903,8 @@ Screen:      use Flare.Screen · screen_dir/1 · use_cache/1 · mount/2 handle_e
 Socket:      assign/2 (keyword list) · assign/3 (atom key) · fields user_id screen_module screen_name assigns directives
 UserState (screen API, auto-imported):
              put_user_state/2,3 · get_user_state/2,3 · delete_user_state/2 · clear_user_state/1 · user_state_keys/1
-Directives:  navigate/2,3 · show_alert/3,4 · store_login_token/2 · clear_login_token/1 · haptic/1,2 · hide_scaffold/2 · show_scaffold/2
-Router:      use Flare.Router · screen/2,3 (opts: roles, dock, scaffold, region) · registered_screens/0
+Directives:  navigate/2,3 · show_alert/3,4 · store_login_token/2 · clear_login_token/1 · haptic/1,2 · hide_dock/1 · show_dock/1
+Router:      use Flare.Router · screen/2,3 (opts: roles, dock) · registered_screens/0
 Flare:       push_to_user/3 · push_directive_to_client/3,4 · update_layout/2 · broadcast_to_screen/2 · broadcast_to_topic/2
              cross_device_update/2,3 (returns socket) · sync_user_state/2 (map | fun/1)
 UserStateStore (raw, takes user_id): update/2 · update_with/2 · save/2 · get_all/1 · invalidate/2 · stop/1 · owner_node/1
@@ -917,12 +913,12 @@ Diff:        compute/2 · empty?/1 · split/2
 Presence:    Phoenix.Presence API (Flare.Presence.list/1 …)
 Client URLs: flare://action?flare_action=… | flare://clienttask?task=… | flare://clientplugin?plugin=…&result_var=…
 Built-in local actions: toggle_dark_mode
-Built-in tasks: open_browser force_logout haptic show_alert show_scaffold hide_scaffold retry_connection
+Built-in tasks: open_browser force_logout haptic show_alert show_dock hide_dock retry_connection
 Built-in pane: placeholder_pane
 Reserved client vars: local_dark_mode local_wide_screen local_flare_pending_<action>
                       local_connection_lost_{icon,title,message} local_screen_error_message
 Reserved join param: _layout_hash
-Reserved envelope fields: layout_hash layout_cached scaffold directives
+Reserved envelope fields: layout_hash layout_cached dock directives
 ```
 
 ---
@@ -931,7 +927,7 @@ Reserved envelope fields: layout_hash layout_cached scaffold directives
 
 - [ ] Complete files with paths; "After pasting" list included.
 - [ ] `use Flare.Screen` then `screen_dir __DIR__`; `mount/2` defined.
-- [ ] Router name = JSON file names; screen registered; `dock: true | false` (or `scaffold:`) deliberate.
+- [ ] Router name = JSON file names; screen registered; `dock: true | false | omitted` deliberate.
 - [ ] `assign` keys atoms; `assign/2` gets a keyword list, never a map.
 - [ ] No `local_*` assigns, no `nil` assigns, no structs/tuples, no directives in `mount`.
 - [ ] No per-user layouts; no `_layout_hash` param use.

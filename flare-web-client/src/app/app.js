@@ -39,8 +39,7 @@ window.__flare_start__ = function () {
       token:             cfg.token             || localStorage.getItem("flare_token"),
       rootEl:            rootEl,
       entryScreen:       cfg.entryScreen       || "home",
-      persistentScreens: cfg.persistentScreens || [],
-      scaffoldRegions:   cfg.scaffoldRegions   || [],
+      dockScreen:        cfg.dockScreen !== undefined ? cfg.dockScreen : "dock",
     });
 
     client.connect();

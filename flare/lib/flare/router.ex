@@ -71,6 +71,19 @@ defmodule Flare.Router do
         end
       end
 
+  ## Dock visibility — dock: option
+
+  Flare's UI has two mounts: `content` (the active screen) and `dock` (the
+  persistent navigation chrome). Each content screen can declare whether the
+  dock is shown while it is active:
+
+      screen "home",       MyApp.Home,       dock: true    # show dock
+      screen "onboarding", MyApp.Onboarding, dock: false   # hide dock, content uses full screen
+      screen "other",      MyApp.Other                     # untouched, dock keeps its state
+
+  Register the dock itself like any screen: `screen "dock", MyApp.Dock`.
+  At runtime use `show_dock/1` / `hide_dock/1` (see Flare.Directives).
+
   ## No roles: — open to all
 
   A screen with no `roles:` option and no `authorize/2` override is open

@@ -7,8 +7,8 @@ import dev.flareframework.extensions.builtin.tasks.open_browser.OpenBrowserTask;
 import dev.flareframework.extensions.builtin.tasks.force_logout.ForceLogoutTask;
 import dev.flareframework.extensions.builtin.tasks.haptic.HapticTask;
 import dev.flareframework.extensions.builtin.tasks.show_alert.ShowAlertTask;
-import dev.flareframework.extensions.builtin.tasks.show_scaffold.ShowScaffoldTask;
-import dev.flareframework.extensions.builtin.tasks.hide_scaffold.HideScaffoldTask;
+import dev.flareframework.extensions.builtin.tasks.show_dock.ShowDockTask;
+import dev.flareframework.extensions.builtin.tasks.hide_dock.HideDockTask;
 import dev.flareframework.extensions.builtin.tasks.retry_connection.RetryConnectionTask;
 
 // Builtin native panes
@@ -52,8 +52,8 @@ public final class FlareExtensions {
         new ForceLogoutTask().register();
         new HapticTask().register();
         new ShowAlertTask().register();
-        new ShowScaffoldTask().register();
-        new HideScaffoldTask().register();
+        new ShowDockTask().register();
+        new HideDockTask().register();
         new RetryConnectionTask().register();
     }
 

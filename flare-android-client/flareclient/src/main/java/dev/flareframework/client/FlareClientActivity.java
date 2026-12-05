@@ -87,9 +87,8 @@ import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-// ── MULTI-MOUNT ADDITIONS ───────────────────────────────────────────────────
+// DivViewFacade lets us identify which Mount a tap came from.
 // Map/HashMap/Arrays/List back the new Mount registry (persistentMounts) and
-// the SCAFFOLD_REGIONS whitelist. DivViewFacade is the type the action handler
 // now hands us so we can identify which Mount a tap came from.
 import java.util.Map;
 import java.util.HashMap;
@@ -163,7 +162,7 @@ public class FlareClientActivity extends AppCompatActivity {
     //  MULTI-MOUNT ARCHITECTURE
     //
     //  Mirrors the web client's `_makeMount(el, screenName)` exactly:
-    //  every region (content + 5 persistent scaffold regions) is a Mount
+    //  every region (content + dock) is a Mount 
     //  with its own <container view, Phoenix channel, screen name,
     //  rendered Div2View, and per-mount pending-action set>.
     //
@@ -175,8 +174,7 @@ public class FlareClientActivity extends AppCompatActivity {
     //  6 Div2Views can be rendered and tapped independently.
     // ══════════════════════════════════════════════════════════════════════
     private static class Mount {
-        /** Region name — "content" for the primary screen, or the scaffold
-         *  region name ("bottom_bar", "top_bar", "drawer", "end_drawer", "overlay"). */
+        /** Mount name — "content" for the primary screen, or "dock". */
         final String region;
 
         /** The FrameLayout this mount's Div2View gets attached to. */
@@ -218,7 +216,7 @@ public class FlareClientActivity extends AppCompatActivity {
     // conceptually the same phase LoginActivity's connection is in. Once a
     // screen has rendered successfully at least once, any later connection
     // drop is just background flakiness: PhoenixSocket keeps retrying on
-    // its own, and retryCurrentScreen()/joinPersistentScreens() already
+    //  on its own, and retryCurrentScreen()/joinDock() already
     // rejoin everything automatically once it reconnects. Interrupting an
     // already-loaded screen with a non-cancelable modal is unnecessary and
     // can force the user to tap Retry repeatedly just to get back to a
@@ -226,18 +224,13 @@ public class FlareClientActivity extends AppCompatActivity {
     // lightweight, self-dismissing inline overlay instead.
     private boolean hasEverLoadedContent = false;
 
-    // All 5 persistent scaffold regions, keyed by region name. Joined once,
-    // right after socket.onOpen(), and never left for the life of the session
-    // (mirrors web's "these channels are never left by navigateTo()" comment).
-    private final Map<String, Mount> persistentMounts = new HashMap<>();
+    // The persistent dock mount. Joined ONCE when the socket opens ("flare:dock"),
+    // never left by navigateTo()/navigateBack(), rejoined on reconnect.
+    private Mount dockMount;
 
-    //  of the 5 persistent regions, only these 4 participate in
-    // per-screen scaffold visibility toggling (envelope.scaffold list +
-    // show_scaffold/hide_scaffold commands). "overlay" is intentionally
-    // excluded — it self-governs its own visibility via its own DivKit
-    // variable (flare_overlay_visible), exactly like the web client's
-    // scaffoldRegions config which excludes "overlay" for the same reason.
-    private final List<String> SCAFFOLD_REGIONS = Arrays.asList("dock");
+    // What the current content screen / show_dock / hide_dock asked for.
+    // TransitionOverlay error states hide the dock temporarily and restore THIS.
+    private boolean dockDesiredVisible = true;
 
     // ── Views (Android-only, no mount equivalent needed) ────────────────────────
     private TransitionOverlayView transitionOverlay; // navigation loading animation + error card
@@ -390,13 +383,12 @@ public class FlareClientActivity extends AppCompatActivity {
         ambientIsland = findViewById(R.id.ambient_island);
         ambientIsland.setupInitialHeroState(); // Start centered during initial connection
         transitionOverlay.setAmbientIsland(ambientIsland);
-        transitionOverlay.setOnErrorVisibilityListener(
-                () -> { for (String r : SCAFFOLD_REGIONS) hideScaffold(r); },
-                () -> { for (String r : SCAFFOLD_REGIONS) showScaffold(r); }
-        );
+        // Error card / connection-lost screen covers the dock: hide it so it can't be
+        // tapped behind the overlay, restore it afterwards.
+        transitionOverlay.setOnErrorVisibilityListener(this::suspendDock, this::restoreDock);
 
         contentMount = new Mount("content", flContent);
-        persistentMounts.put("dock", new Mount("dock", flDock));
+        dockMount = new Mount("dock", flDock);
 
         // Read intent extras
         wsUrl               = getIntent().getStringExtra(EXTRA_WS_URL);
@@ -520,7 +512,7 @@ public class FlareClientActivity extends AppCompatActivity {
         // through the transparent transition overlay the instant the old
         // screen is cleared, before the new screen has loaded.
         contentMount.container.setBackgroundColor(isDarkMode ? COLOR_BG_DARK : COLOR_BG_LIGHT);
-        persistentMounts.get("dock").container.setBackgroundColor(isDarkMode ? COLOR_DOCK_DARK : COLOR_DOCK_LIGHT);
+        dockMount.container.setBackgroundColor(isDarkMode ? COLOR_DOCK_DARK : COLOR_DOCK_LIGHT);
 
         // ═══════════════════════════════════════════════════════════════
         //  LOCAL ENGINE SETUP
@@ -564,19 +556,19 @@ public class FlareClientActivity extends AppCompatActivity {
                 this,
                 globalVarsController,
                 clientPluginContext,
-                // Mount-liveness check (protocol §11): a screen name is
-                // "still live" if it's either the current content screen or
-                // one of the always-mounted persistent scaffold regions.
+                // Mount-liveness check (protocol §11): a screen name is "still live"
+                // if it's the current content screen or the always-mounted dock.
                 screenName -> screenName != null &&
-                        (screenName.equals(contentMount.screenName) || persistentMounts.containsKey(screenName)),
+                        (screenName.equals(contentMount.screenName) || screenName.equals(dockMount.screenName)),
                 // Fires on_success/on_error/on_cancel through the EXISTING
                 // pending-lock + channel-push path — never a new/parallel
                 // action-dispatch mechanism.
                 (actionName, originScreenName) -> {
                     Mount targetMount = contentMount;
-                    if (originScreenName != null && !originScreenName.equals(contentMount.screenName)) {
-                        Mount region = persistentMounts.get(originScreenName);
-                        if (region != null) targetMount = region;
+                    if (originScreenName != null
+                            && !originScreenName.equals(contentMount.screenName)
+                            && originScreenName.equals(dockMount.screenName)) {
+                        targetMount = dockMount;
                     }
                     JSONObject followUpPayload = new JSONObject();
                     try {
@@ -728,7 +720,7 @@ public class FlareClientActivity extends AppCompatActivity {
             Log.d(TAG, "Socket opened");
             reconnectFailureStreak = 0; // connection succeeded — clear the streak
             runOnUiThread(() -> {
-                joinPersistentScreens();
+                joinDock();
 
                 if (transitionOverlay.isVisible() && hasEverLoadedContent) {
                     // Don't switch to the transparent spinner here — that
@@ -799,23 +791,14 @@ public class FlareClientActivity extends AppCompatActivity {
     // ═══════════════════════════════════════
 
     /**
-     * Joins every persistent scaffold region ("bottom_bar", "top_bar", "drawer",
-     * "end_drawer", "overlay") exactly once. Called from socket.onOpen() — see
-     * buildAndConnectSocket() — so it also naturally re-runs on reconnect.
-     *
-     * The `m.channel == null` guard is what makes it safe to call repeatedly:
-     * a mount that's already joined is skipped.
-     * (nulling out persistent mounts' channels during the reconnect teardown in
-     * storeToken()) matters — if we forgot that, this guard would see a stale
-     * non-null channel object and never rejoin after a token upgrade.
+     * Joins "flare:dock" exactly once per socket. Called from socket.onOpen(), so it also
+     * re-runs on reconnect: a dock channel that is null or CLOSED is recreated, one that is
+     * joining/errored rejoins itself. storeToken() nulls the channel before rebuilding the
+     * socket so the new socket joins a fresh channel.
      */
-    private void joinPersistentScreens() {
-        for (Mount m : persistentMounts.values()) {
-            // FIX: If the channel is null OR dead (isClosed), we must recreate it.
-            if (m.channel == null || m.channel.isClosed()) {
-                // By convention, region name == screen name for every scaffold region.
-                joinChannel(m, m.region, null, null);
-            }
+    private void joinDock() {
+        if (dockMount != null && (dockMount.channel == null || dockMount.channel.isClosed())) {
+            joinChannel(dockMount, "dock", null, null);
         }
     }
 
@@ -826,8 +809,7 @@ public class FlareClientActivity extends AppCompatActivity {
     /**
      * Navigate the CONTENT mount to a different screen.
      *
-     *  this now ONLY ever touches contentMount — persistent regions
-     * (bottom bar, header, drawers, overlay) are never left or rejoined here,
+     *  this now ONLY ever touches contentMount — the dock is never left or rejoined here,
      * exactly matching the web client's navigateTo() comment: "ONLY affects the
      * primary content mount."
      *
@@ -1180,8 +1162,8 @@ public class FlareClientActivity extends AppCompatActivity {
 
     /**
      * GENERIC channel-join used by EVERY mount — content via navigateTo()/
-     * navigateBack()/retryCurrentScreen(), and every persistent region via
-     * joinPersistentScreens(). This single method replaces the THREE
+     * navigateBack()/retryCurrentScreen(), and the dock via
+     * joinDock(). This single method replaces the THREE
      * near-duplicate join blocks that used to exist (one per navigation method)
      * and is the direct Android equivalent of the web client's `_joinChannel()`.
      *
@@ -1218,7 +1200,7 @@ public class FlareClientActivity extends AppCompatActivity {
      * Shared error/timeout handling for joinChannel(). Auth failures redirect to
      * login regardless of which mount failed. Any other failure only shows the
      * user-facing transition-overlay error if it was the CONTENT mount that
-     * failed — a persistent region failing to join (e.g. bottom_bar) shouldn't
+     * failed — the dock failing to join shouldn't
      * block the whole screen with an error card.
      */
     private void handleJoinFailure(String screenName, Mount mount, JSONObject p) {
@@ -1254,11 +1236,11 @@ public class FlareClientActivity extends AppCompatActivity {
                         mount, "Could not load screen: " + screenName, this::retryCurrentScreen));
             }
         } else {
-            // Isolate the failure to this one region instead of leaving it in
-            // limbo — mirrors the web client's _hideBrokenRegion().
-            Log.e(TAG, "Failed to join persistent region channel: flare:" + screenName
-                    + " (region=" + mount.region + ")");
-            runOnUiThread(() -> mount.container.setVisibility(View.GONE));
+            // A dock join failure must never block the content screen: just hide the dock.
+            Log.e(TAG, "Failed to join dock channel: flare:" + screenName);
+            if (mount == dockMount) {
+                runOnUiThread(() -> dockMount.container.setVisibility(View.GONE));
+            }
         }
     }
 
@@ -1272,8 +1254,8 @@ public class FlareClientActivity extends AppCompatActivity {
      * Pops the back stack to go to the previous Flare CONTENT screen.
      * If the stack is empty, finish the Activity (goes back to MainActivity).
      *
-     * This mirrors the web client's window popstate handler. Persistent
-     * scaffold regions are never affected by the back button.
+     * This mirrors the web client's window popstate handler. The dock is
+     * never affected by the back button.
      */
     private void handleBack() {
         // If overlay is showing an error, dismiss and go back rather than retry
@@ -1408,14 +1390,10 @@ public class FlareClientActivity extends AppCompatActivity {
                 });
             }
 
-            //  apply scaffold visibility ─────────────────────────
-            // Only the CONTENT mount's init envelope ever carries a "scaffold"
-            // field (it's the router's per-screen `scaffold: [...]` option —
-            // see Flare.Channel.get_router_scaffold/2). Persistent regions never
-            // carry this field on their own init, so we gate on `mount == contentMount`
-            // exactly like the web client does: `if (mount === this.content && envelope.scaffold)`.
-            if (mount == contentMount && envelope.has("scaffold")) {
-                applyScaffold(envelope.optJSONArray("scaffold"));
+            // Only the CONTENT mount's init carries "dock" (the router's per-screen
+            // `dock: true | false`). Absent = leave dock visibility untouched.
+            if (mount == contentMount && parsed.dock != null) {
+                setDockVisible(parsed.dock);
             }
 
             // ── Step 3: Render layout ─────────────────────────────────────────
@@ -1682,7 +1660,7 @@ public class FlareClientActivity extends AppCompatActivity {
                 // doesn't flash the old theme's color.
                 getWindow().getDecorView().setBackgroundColor(next ? COLOR_BG_DARK : COLOR_BG_LIGHT);
                 contentMount.container.setBackgroundColor(next ? COLOR_BG_DARK : COLOR_BG_LIGHT);
-                persistentMounts.get("dock").container.setBackgroundColor(next ? COLOR_DOCK_DARK : COLOR_DOCK_LIGHT);
+                dockMount.container.setBackgroundColor(next ? COLOR_DOCK_DARK : COLOR_DOCK_LIGHT);
             });
             return; // local-only — no server push, no pending lock needed.
         }
@@ -1792,9 +1770,7 @@ public class FlareClientActivity extends AppCompatActivity {
      */
     private Mount findMountForView(DivViewFacade view) {
         if (contentMount.div2View == view) return contentMount;
-        for (Mount m : persistentMounts.values()) {
-            if (m.div2View == view) return m;
-        }
+        if (dockMount != null && dockMount.div2View == view) return dockMount;
         Log.w(TAG, "findMountForView: no mount matched this view — defaulting to content");
         return contentMount;
     }
@@ -2004,21 +1980,10 @@ public class FlareClientActivity extends AppCompatActivity {
                 contentMount.channel = null;
             }
 
-            // ── ──────────────────────────────────────────────────
-            // We're about to shut down the ENTIRE socket and build a new one.
-            // joinPersistentScreens() (called from the new socket's onOpen)
-            // only rejoins a mount whose `channel` is null. If we left the
-            // persistent mounts' stale channel references pointing at the
-            // dead socket, EVERY persistent region (bottom_bar, top_bar,
-            // drawer, end_drawer, overlay) would silently never rejoin after
-            // this reconnect — a guest→logged-in upgrade would leave the
-            // whole scaffold blank. Null them all out here so the guard
-            // in joinPersistentScreens() sees them as needing a fresh join.
-            for (Mount m : persistentMounts.values()) {
-                if (m.channel != null) {
-                    m.channel.leave();
-                    m.channel = null;
-                }
+            // The new socket's onOpen -> joinDock() only joins a dock whose channel is null.
+            if (dockMount != null && dockMount.channel != null) {
+                dockMount.channel.leave();
+                dockMount.channel = null;
             }
 
             if (socket != null) {
@@ -2037,70 +2002,36 @@ public class FlareClientActivity extends AppCompatActivity {
 
 
     // ═══════════════════════════════════════
-    //  SCAFFOLD VISIBILITY
+    //  DOCK VISIBILITY
     // ═══════════════════════════════════════
 
     /**
-     *  apply the content screen's declared scaffold list from its
-     * init envelope's "scaffold" field (router option, e.g.
-     * `scaffold: [:bottom_bar, :top_bar, :drawer, :end_drawer]`).
-     *
-     * Regions listed in SCAFFOLD_REGIONS but NOT present in `scaffoldList` are
-     * hidden; "overlay" is never touched here (it self-governs via its own
-     * flare_overlay_visible variable, same as web).
-     *
-     * @param scaffoldList JSON array of region-name strings from the envelope,
-     *                      or null if the screen didn't declare a scaffold
-     *                      option at all (meaning: "leave current visibility as-is").
+     * Sets the dock's wanted visibility (router `dock:` option, show_dock/hide_dock directives
+     * and client tasks) and applies it.
      */
-    public void applyScaffold(JSONArray scaffoldList) {
-        if (scaffoldList == null) return; // nil in Elixir → client leaves regions untouched.
-
-        Set<String> visible = new HashSet<>();
-        for (int i = 0; i < scaffoldList.length(); i++) {
-            visible.add(scaffoldList.optString(i));
-        }
-
+    public void setDockVisible(boolean visible) {
+        dockDesiredVisible = visible;
         runOnUiThread(() -> {
-            for (String region : SCAFFOLD_REGIONS) {
-                Mount m = persistentMounts.get(region);
-                if (m != null) {
-                    m.container.setVisibility(visible.contains(region) ? View.VISIBLE : View.GONE);
-                }
-            }
+            if (dockMount != null) dockMount.container.setVisibility(visible ? View.VISIBLE : View.GONE);
         });
     }
 
-    /**
-     *  runtime override for a single region — driven by the
-     * server-sent "show_scaffold" command (Flare.Commands.show_scaffold/2).
-     * Does NOT change the screen's declared default in the router; it's a
-     * transient override, e.g. re-showing the bottom bar after a modal-like
-     * flow finishes.
-     */
-    public void showScaffold(String region) {
+    public void showDock() { setDockVisible(true); }
+
+    public void hideDock() { setDockVisible(false); }
+
+    // TransitionOverlay error states: hide the dock temporarily, then restore what the
+    // screen wanted (a dock:false screen stays hidden after recovery).
+    private void suspendDock() {
         runOnUiThread(() -> {
-            Mount m = persistentMounts.get(region);
-            if (m != null) {
-                m.container.setVisibility(View.VISIBLE);
-            } else {
-                Log.w(TAG, "showScaffold: unknown region '" + region + "'");
-            }
+            if (dockMount != null) dockMount.container.setVisibility(View.GONE);
         });
     }
 
-    /**
-     *  runtime override — hides one scaffold region without
-     * changing the screen's declared default. Driven by the server-sent
-     * "hide_scaffold" command (Flare.Commands.hide_scaffold/2).
-     */
-    public void hideScaffold(String region) {
+    private void restoreDock() {
         runOnUiThread(() -> {
-            Mount m = persistentMounts.get(region);
-            if (m != null) {
-                m.container.setVisibility(View.GONE);
-            } else {
-                Log.w(TAG, "hideScaffold: unknown region '" + region + "'");
+            if (dockMount != null) {
+                dockMount.container.setVisibility(dockDesiredVisible ? View.VISIBLE : View.GONE);
             }
         });
     }
@@ -2209,9 +2140,7 @@ public class FlareClientActivity extends AppCompatActivity {
      */
     private void clearAllPendingActions() {
         clearPendingForMount(contentMount);
-        for (Mount m : persistentMounts.values()) {
-            clearPendingForMount(m);
-        }
+        if (dockMount != null) clearPendingForMount(dockMount);
         runOnUiThread(() -> globalVarsController.putOrUpdate(new Variable.BooleanVariable(PENDING_VAR, false)));
     }
 

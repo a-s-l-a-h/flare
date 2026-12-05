@@ -108,29 +108,24 @@ defmodule Flare.Directives do
   end
 
   @doc """
-      Runtime override — hides one scaffold region (`:dock`) without changing the screen's declared default
-      in the router. Useful for transient states, e.g. hiding the bottom bar
-      while a full-screen modal-like flow is active.
+  Runtime override — hides the dock (bottom bar on compact screens, left
+  sidebar on wide screens) without changing the screen's `dock:` default in
+  the router. Useful for transient full-screen states.
 
-      ## Example
+  ## Example
 
-          socket |> hide_scaffold(:dock)
-      """
-      def hide_scaffold(socket, region) do
-        add_directive(socket, "hide_scaffold", %{"region" => to_string(region)})
-      end
+      socket |> hide_dock()
+  """
+  def hide_dock(socket), do: add_directive(socket, "hide_dock", %{})
 
-      @doc """
-      Runtime override — re-shows a scaffold region previously hidden with
-      `hide_scaffold/2`.
+  @doc """
+  Runtime override — re-shows the dock previously hidden with `hide_dock/1`.
 
-      ## Example
+  ## Example
 
-          socket |> show_scaffold(:dock)
-      """
-      def show_scaffold(socket, region) do
-        add_directive(socket, "show_scaffold", %{"region" => to_string(region)})
-      end
+      socket |> show_dock()
+  """
+  def show_dock(socket), do: add_directive(socket, "show_dock", %{})
 
   # ---------------------------------------------------------------------------
   # Private

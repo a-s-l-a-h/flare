@@ -55,7 +55,7 @@ defmodule Flare.Layout do
   Flow on every join (auth, authorize/2 and mount/2 ALWAYS run first):
 
     * hash matches (and screen uses cache) -> HIT: envelope has NO layout/variables,
-      only `layout_cached: true`, `layout_hash`, fresh `state`, `scaffold`.
+      only `layout_cached: true`, `layout_hash`, fresh `state`, `dock`.
     * otherwise -> MISS: full layout + variables + `layout_hash`.
     * `use_cache false` screens never send a hash and never produce a HIT, so
       live JSON edits in development always show up immediately.
@@ -181,7 +181,7 @@ defmodule Flare.Layout do
   @doc false
   # client_hash = the `_layout_hash` the client sent on join (or nil).
   # Both new params are optional (defaults), so every existing caller keeps working.
-  def build_init_envelope(screen_module, screen_name, assigns, scaffold \\ nil, client_hash \\ nil) do
+  def build_init_envelope(screen_module, screen_name, assigns, dock \\ nil, client_hash \\ nil) do
     Flare.Logger.info(__MODULE__, "Building INIT for: #{screen_name}")
 
     # IMPORTANT: assigns is this user's own runtime state from their
@@ -210,12 +210,11 @@ defmodule Flare.Layout do
       "state" => stringify_keys(assigns)
     }
 
-    # Only add "scaffold" if the screen actually declared one in the router.
-    # Absence (nil) means the client leaves current region visibility as-is —
-    # this keeps every screen that hasn't opted in behaving exactly as before.
+    # Only add "dock" if the screen declared `dock: true | false` in the router.
+    # Absence (nil) means the client leaves current dock visibility as-is.
     base =
-      if scaffold do
-        Map.put(base, "scaffold", Enum.map(scaffold, &to_string/1))
+      if is_boolean(dock) do
+        Map.put(base, "dock", dock)
       else
         base
       end

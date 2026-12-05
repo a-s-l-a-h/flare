@@ -173,12 +173,12 @@ defmodule Flare.Channel do
 
     case Flare.Lifecycle.mount(screen_module, params, flare_socket) do
           {:ok, mounted_socket} ->
-            # nil means "screen declared no scaffold: option" — client leaves regions untouched.
-            # [] means "this screen explicitly wants every scaffold region hidden".
-            scaffold = get_router_scaffold(router, screen_name)
+            # true  -> show dock, false -> hide dock, nil -> screen declared no `dock:` option,
+            # so the client leaves dock visibility untouched.
+            dock = get_router_dock(router, screen_name)
             # client_hash lets Flare.Layout answer with a tiny "layout_cached" envelope
             # when the client already holds this exact layout version.
-            envelope = Flare.Layout.build_init_envelope(screen_module, screen_name, mounted_socket.assigns, scaffold, client_hash)
+            envelope = Flare.Layout.build_init_envelope(screen_module, screen_name, mounted_socket.assigns, dock, client_hash)
         new_channel_socket = assign(channel_socket, :flare_socket, mounted_socket)
         send(self(), {:push_init, envelope})
         {:ok, new_channel_socket}
@@ -239,31 +239,28 @@ defmodule Flare.Channel do
     end)
   end
 
-  # Returns the scaffold: list for a screen (persistent regions this screen wants
-      # visible — e.g. [:bottom_bar, :top_bar]), or nil if the screen didn't declare one.
-      # nil is intentionally distinct from [] — nil tells the client "don't touch scaffold
-      # visibility, leave whatever it currently has"; [] tells it "hide every scaffold region".
-  # dock: true  -> ["dock"]   (show dock)
-  # dock: false -> []         (hide dock)
-  # scaffold: [...] still honoured for backward compatibility
-  # neither     -> nil        (client leaves dock as-is)
-  defp get_router_scaffold(router, screen_name) do
-    Enum.find_value(router.registered_screens(), nil, fn
+  # Returns the per-screen `dock:` router option:
+  #   true  -> show the dock when this screen loads
+  #   false -> hide the dock when this screen loads
+  #   nil   -> option not declared; client leaves dock visibility as-is
+  #
+  # NOTE: Enum.find_value skips `false`, so the value is wrapped in a tuple.
+  defp get_router_dock(router, screen_name) do
+    router.registered_screens()
+    |> Enum.find_value(nil, fn
       {^screen_name, _module, opts} ->
-        cond do
-          Keyword.has_key?(opts, :dock) ->
-            if Keyword.get(opts, :dock), do: [:dock], else: []
-
-          Keyword.has_key?(opts, :scaffold) ->
-            Keyword.get(opts, :scaffold)
-
-          true ->
-            nil
+        case Keyword.fetch(opts, :dock) do
+          {:ok, value} when is_boolean(value) -> {:dock, value}
+          _ -> {:dock, nil}
         end
 
       _ ->
         nil
     end)
+    |> case do
+      {:dock, value} -> value
+      nil -> nil
+    end
   end
 
   # Calls the configured role_resolver to get the user's role,

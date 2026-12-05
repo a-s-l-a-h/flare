@@ -36,7 +36,6 @@ Early flare ios client development attempt : https://github.com/a-s-l-a-h/flare-
 11. [Commands (Server → Client Instructions)](#commands-server--client-instructions)
 12. [Authentication & Tokens](#authentication--tokens)
 13. [Authorization (`authorize/2` and Router Roles)](#authorization-authorize2-and-router-roles)
-14. [Scaffold Regions & the Multi-Mount Architecture](#scaffold-regions--the-multi-mount-architecture)
 15. [Shared / Multi-User Screens (`topic/2` and Presence)](#shared--multi-user-screens-topic2-and-presence)
 16. [Server-Initiated Pushes (Broadcasting APIs)](#server-initiated-pushes-broadcasting-apis)
 17. [The Binary Protocol & `optimize`](#the-binary-protocol--optimize)
@@ -208,7 +207,6 @@ flare/
 │   └── flare/
 │       ├── application.ex     # OTP application — starts Registry, PubSub, ETS cache
 │       ├── channel.ex         # The Phoenix.Channel — join/mount/handle_in/handle_info
-│       ├── commands.ex        # Command builders (navigate, show_alert, haptic, ...)
 │       ├── diff.ex            # Pure assigns-diffing logic
 │       ├── layout.ex          # ETS cache + envelope builders (init/patch/layout_update)
 │       ├── lifecycle.ex       # Safe wrapper around your mount/handle_event/handle_info
@@ -238,7 +236,7 @@ flare/
 │       │   └── accounts/           # User, Identity, AuthToken — see Authentication
 │       ├── flare_app/
 │       │   ├── flare_router.ex     # `use Flare.Router` — registers every screen
-│       │   ├── scaffold/           # Persistent regions: bottom_bar, top_bar, drawer, ...
+│       │   ├── dock/               # Persistent regions you can use for navigation etc.. like a bottom bar
 │       │   └── screens/            # Your actual app screens, one folder each
 │       │       └── <screen_name>/
 │       │           ├── <screen_name>.ex     # Flare.Screen module
@@ -602,10 +600,6 @@ defmodule MyApp.FlareApp.FlareRouter do
   screen "profile", MyApp.Profile, roles: [:admin]
   screen "orders",  MyApp.Orders,  roles: [:admin, :staff]
   screen "account", MyApp.Account, roles: [:user, :admin]
-
-  # Persistent scaffold regions are registered exactly the same way —
-  # see the Scaffold section for what `scaffold:` on OTHER screens means.
-  screen "bottom_bar", MyApp.Scaffold.BottomBar, region: :bottom_bar
 end
 
 ```
@@ -651,15 +645,6 @@ end
 If a screen declares `roles: [...]` but no `role_resolver` is configured at all, Flare **fails closed** — it denies access and logs a clear error telling you to add the config line. It will never silently treat an unconfigured resolver as "open to everyone."
 
 If neither `roles:` nor a custom `authorize/2` is present, a screen is open to any _authenticated_ user (i.e. anyone who passed `UserSocket`'s token check, guests included).
-
-### `scaffold:` option
-
-```elixir
-screen "home", MyApp.Home, scaffold: [:bottom_bar]
-
-```
-
-This is unrelated to access control — it tells the client which persistent scaffold regions should be visible while this particular screen is the active content. 
 
 ----------
 
@@ -1005,16 +990,6 @@ socket |> haptic(:error)
 
 Valid styles: `:success`, `:warning`, `:error`, `:light`, `:medium`, `:heavy`.
 
-### `hide_scaffold/2` and `show_scaffold/2`
-
-```elixir
-socket |> hide_scaffold(:bottom_bar)
-socket |> show_scaffold(:bottom_bar)
-
-```
-
-Runtime overrides for one scaffold region (`:bottom_bar`, `:top_bar`, `:drawer`, `:end_drawer`), without changing the screen's declared default `scaffold:` list in the router. Useful for transient states — e.g. hiding the bottom bar while a full-screen modal-like flow is active on the current screen, then re-showing it afterward.
-
 ----------
 
 ## Authentication & Tokens
@@ -1162,39 +1137,7 @@ Both paths run **before** `mount/2`, and a rejection never leaks any layout/stat
 
 ----------
 
-## Scaffold Regions & the Multi-Mount Architecture
 
-Most real apps have persistent chrome around the "current screen" — a bottom tab bar, a top bar, side drawers, a global toast/overlay. Flare calls these **scaffold regions**, and they're implemented as ordinary Flare screens (own `.ex` module, own `layout/`/`state/`), just joined and kept alive differently by the client.
-
-### Server side: registering a scaffold region
-
-```elixir
-# Router
-screen "bottom_bar", MyApp.Scaffold.BottomBar, region: :bottom_bar
-
-```
-
-```elixir
-defmodule MyApp.Scaffold.BottomBar do
-  use Flare.Screen
-  screen_dir __DIR__
-  use_cache true
-
-  @impl true
-  def mount(_params, socket) do
-    {:ok, assign(socket, flare_bottom_bar_visible: true, flare_active_tab: "home")}
-  end
-
-  @impl true
-  def handle_event("tab_tap", %{"tab" => tab}, socket) do
-    socket
-    |> assign(:flare_active_tab, tab)
-    |> navigate(tab)                # navigate/3 targets the CONTENT mount, always
-    |> then(&{:noreply, &1})
-  end
-end
-
-```
 
 Note `flare_active_tab` is exactly the kind of value you'd put in `global_keys` — the bottom bar assigns it, but the _content_ screen (or another scaffold region) may want to reflect the same value too.
 
@@ -1257,7 +1200,25 @@ end
 
 ```
 
-Because this is 100% server-decided and DB-backed (never cached, never client-side), it's trivially safe to add a new one-time announcement by just appending an entry to a list in the module — no migration, no new module, and it fires correctly even for a user reconnecting from a totally different device.
+## Dock & the Two-Mount Architecture
+
+Flare's UI is always two mounts:
+
+1. **content** — the active screen. Navigated with `navigate/3`, back button, deep links.
+2. **dock** — one persistent navigation chrome (bottom bar on compact screens,
+   left sidebar on wide screens). Joined once as `flare:dock`, never left by navigation.
+
+Per-screen dock visibility is declared in the router:
+
+```elixir
+screen "home",       MyApp.Home,       dock: true    # show dock
+screen "onboarding", MyApp.Onboarding, dock: false   # hide dock, content fills the screen
+screen "other",      MyApp.Other                     # leave dock as-is
+screen "dock",       MyApp.Dock                      # the dock screen itself
+```
+
+Runtime control: `show_dock(socket)` / `hide_dock(socket)` from the server, or
+`flare://clienttask?task=show_dock` / `task=hide_dock` from layout JSON.
 
 ----------
 
@@ -1676,7 +1637,7 @@ ETS caching on/off for this one screen.
 
 ```elixir
 screen(page_name, module, opts \\ [])
-# opts: roles: [atom], scaffold: [atom], region: atom (for scaffold screens)
+# opts: roles: [atom]
 
 registered_screens()
 # Auto-generated — returns all {name, module, opts} tuples. Used internally.
@@ -1699,8 +1660,6 @@ show_alert(socket, title, message, button \\ "OK")
 store_token(socket, token)
 clear_storage(socket)
 haptic(socket, style \\ :success)   # :success | :warning | :error | :light | :medium | :heavy
-hide_scaffold(socket, region)       # :bottom_bar | :top_bar | :drawer | :end_drawer
-show_scaffold(socket, region)
 
 ```
 

@@ -3,7 +3,7 @@
 
 Server-Driven UI library for Phoenix + DivKit. Build native Android and Web apps from one Elixir codebase.
 
-> ⚠️ **This is a proof of concept — version 0.5, not production ready.**
+> ⚠️ **This is a proof of concept — version 0.01, not production ready.**
 > It demonstrates the SDUI architecture and core ideas. APIs will change. Use it to understand the pattern, run the demo, and build on these concepts.
 
 ---
@@ -516,9 +516,9 @@ Map.get(socket.assigns, :flare_count, 0)
 
 ----------
 
-## Commands
+## Directives
 
-`use Flare.Screen` imports all command functions automatically.
+`use Flare.Screen` imports all directive functions from `Flare.Directives` automatically.
 
 ```elixir
 socket |> navigate("store")
@@ -703,10 +703,6 @@ Maps screen name strings to screen modules
 `Flare.Layout`
 
 Builds JSON envelopes sent to clients
-
-`Flare.Commands`
-
-Helper functions that attach commands to a socket
 
 `Flare.Lifecycle`
 

@@ -26,7 +26,7 @@ output projection, and `FlareExportedVariables`.
 Not in scope: which plugins/tasks exist (additive, no protocol change
 needed), the existing hardcoded local intercepts (`toggle_dark_mode`,
 `open_drawer`, `close_drawer`, `open_end_drawer`, `close_end_drawer` —
-untouched), and the existing scaffold model (untouched).
+(untouched), and the dock visibility model (untouched).
 
 ---
 
@@ -199,7 +199,7 @@ registered plugin/task ids at runtime.
 
 ## 15. Naming disambiguation
 
-- `FlareCommandHandler` (existing) executes SERVER-sent commands
+- `FlareServerDirectiveHandler` (existing) executes SERVER-sent directives
   delivered inside init/patch envelopes. Unrelated to
   `FlareClientTask`, which never touches the server.
 - `FlareEnvelope` (existing) parses the server wire message. Unrelated
