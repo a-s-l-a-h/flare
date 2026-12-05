@@ -77,7 +77,42 @@
                   "font_size": 14,
                   "text_color": "@{local_dark_mode ? '#9090a8' : '#888888'}",
                   "text_alignment_horizontal": "center",
-                  "margins": { "bottom": 32 }
+                  "margins": { "bottom": 24 }
+                },
+                {
+                  "type": "container",
+                  "orientation": "horizontal",
+                  "width": { "type": "wrap_content" },
+                  "visibility": "@{flare_session_count_text == '' ? 'gone' : 'visible'}",
+                  "background": [{ "type": "solid", "color": "@{local_dark_mode ? '#1c1c2e' : '#ffffff'}" }],
+                  "border": { "corner_radius": 12 },
+                  "paddings": { "top": 10, "bottom": 10, "left": 16, "right": 16 },
+                  "margins": { "bottom": 24 },
+                  "content_alignment_vertical": "center",
+                  "items": [
+                    {
+                      "type": "text",
+                      "text": "@{flare_session_count_text}",
+                      "width": { "type": "wrap_content" },
+                      "font_size": 13,
+                      "font_weight": "medium",
+                      "text_color": "@{local_dark_mode ? '#f0f0f5' : '#1a1a2e'}",
+                      "margins": { "right": 12 }
+                    },
+                    {
+                      "type": "text",
+                      "text": "✕",
+                      "width": { "type": "wrap_content" },
+                      "font_size": 13,
+                      "font_weight": "bold",
+                      "text_color": "@{local_dark_mode ? '#9090a8' : '#888888'}",
+                      "paddings": { "left": 4, "right": 4 },
+                      "action": {
+                        "log_id": "btn_clear_session_count",
+                        "url": "flare://action?flare_action=clear_session_count"
+                      }
+                    }
+                  ]
                 },
                 {
                   "type": "text",

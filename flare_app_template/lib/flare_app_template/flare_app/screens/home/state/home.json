@@ -1,5 +1,6 @@
 {
   "variables": [
-    { "name": "flare_greeting", "type": "string", "value": "" }
+    { "name": "flare_greeting", "type": "string", "value": "" },
+    { "name": "flare_session_count_text", "type": "string", "value": "" }
   ]
 }
