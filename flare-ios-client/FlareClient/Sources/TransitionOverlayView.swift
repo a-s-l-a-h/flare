@@ -16,6 +16,7 @@ public final class TransitionOverlayView: UIView {
     private var timeoutWorkItem: DispatchWorkItem?
     private var onRetryAction: (() -> Void)?
     public private(set) var isVisible: Bool = false
+    private var errorVisible: Bool = false
 
     public init() {
         super.init(frame: .zero)
@@ -126,7 +127,10 @@ public final class TransitionOverlayView: UIView {
         isVisible = false
         isHidden = true
         ambientIsland?.setLoading(false)
-        onErrorHidden?()
+        if errorVisible {
+            errorVisible = false
+            onErrorHidden?()
+        }
         resetFallback()
     }
 
@@ -139,6 +143,7 @@ public final class TransitionOverlayView: UIView {
         connectionLostContainer.isHidden = true
         errorMessageLabel.text = message
         ambientIsland?.setLoading(false)
+        errorVisible = true
         onErrorShown?()
     }
 
@@ -153,6 +158,7 @@ public final class TransitionOverlayView: UIView {
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         connectionLostContainer.addSubview(view)
         ambientIsland?.setLoading(false)
+        errorVisible = true
         onErrorShown?()
     }
 

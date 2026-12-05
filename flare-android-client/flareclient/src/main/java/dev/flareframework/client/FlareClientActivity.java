@@ -128,6 +128,9 @@ public class FlareClientActivity extends AppCompatActivity {
     // High-polish neutral base that visually blends with both light cards and dark cards
     private static final int COLOR_BG_LIGHT = 0xFFF4F5F9; // Soft porcelain light base
     private static final int COLOR_BG_DARK  = 0xFF0E0E14; // Deep obsidian dark base
+    private static final int COLOR_DOCK_LIGHT = 0xFFFFFFFF; // matches dock.json (#ffffff)
+    private static final int COLOR_DOCK_DARK  = 0xFF1C1C2E; // matches dock.json (#1c1c2e)
+    private boolean wideDock = false;
 
     // ── SLIDE TRANSITION — developer-tunable, global for the whole app ──────
     // Set these from anywhere (e.g. Application.onCreate()) before any screen
@@ -234,12 +237,7 @@ public class FlareClientActivity extends AppCompatActivity {
     // excluded — it self-governs its own visibility via its own DivKit
     // variable (flare_overlay_visible), exactly like the web client's
     // scaffoldRegions config which excludes "overlay" for the same reason.
-    // all scafold region
-//    private final List<String> SCAFFOLD_REGIONS =
-//            Arrays.asList("bottom_bar", "top_bar", "drawer", "end_drawer");
-    //only bottom bar and content area
-    private final List<String> SCAFFOLD_REGIONS =
-            Arrays.asList("bottom_bar");
+    private final List<String> SCAFFOLD_REGIONS = Arrays.asList("dock");
 
     // ── Views (Android-only, no mount equivalent needed) ────────────────────────
     private TransitionOverlayView transitionOverlay; // navigation loading animation + error card
@@ -361,22 +359,27 @@ public class FlareClientActivity extends AppCompatActivity {
         FlareScreenCache.init(this);
 
         // 2. Automatically handle OS Status Bar (top) & Navigation Bar (bottom) insets
+        wideDock = getResources().getBoolean(R.bool.flare_wide_dock);
+
         FrameLayout flContent = findViewById(R.id.fl_content);
-        FrameLayout flBottomBar = findViewById(R.id.fl_bottom_bar);
+        FrameLayout flDock = findViewById(R.id.fl_dock);
 
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(flContent, (v, insets) -> {
-            androidx.core.graphics.Insets statusBar = insets.getInsets(
-                    androidx.core.view.WindowInsetsCompat.Type.statusBars()
-            );
-            v.setPadding(0, statusBar.top, 0, 0);
+            androidx.core.graphics.Insets bars = insets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars());
+            // Phone: dock owns the bottom inset. Tablet: content owns it (dock is on the left).
+            v.setPadding(0, bars.top, 0, wideDock ? bars.bottom : 0);
             return insets;
         });
 
-        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(flBottomBar, (v, insets) -> {
-            androidx.core.graphics.Insets navBar = insets.getInsets(
-                    androidx.core.view.WindowInsetsCompat.Type.navigationBars()
-            );
-            v.setPadding(0, 0, 0, navBar.bottom);
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(flDock, (v, insets) -> {
+            androidx.core.graphics.Insets bars = insets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars());
+            if (wideDock) {
+                v.setPadding(bars.left, bars.top, 0, bars.bottom);
+            } else {
+                v.setPadding(0, 0, 0, bars.bottom);
+            }
             return insets;
         });
 
@@ -388,26 +391,12 @@ public class FlareClientActivity extends AppCompatActivity {
         ambientIsland.setupInitialHeroState(); // Start centered during initial connection
         transitionOverlay.setAmbientIsland(ambientIsland);
         transitionOverlay.setOnErrorVisibilityListener(
-                () -> hideScaffold("bottom_bar"),
-                () -> showScaffold("bottom_bar")
+                () -> { for (String r : SCAFFOLD_REGIONS) hideScaffold(r); },
+                () -> { for (String r : SCAFFOLD_REGIONS) showScaffold(r); }
         );
 
-        //  create every Mount up front ─────────────────────────
-        // The content mount is the one navigateTo() swaps. The 4 findViewById
-        // ids below correspond 1:1 to the FrameLayouts added in
-        // activity_flare_client.xml. Region names here MUST exactly match the
-        // Flare screen names your router registers them under
-        // (see FlareRouter: "bottom_bar", "overlay", "top_bar", "drawer", "end_drawer").
-        // all scaffold region
-//        contentMount = new Mount("content", findViewById(R.id.fl_content));
-//        persistentMounts.put("bottom_bar", new Mount("bottom_bar", findViewById(R.id.fl_bottom_bar)));
-//        persistentMounts.put("top_bar",    new Mount("top_bar",    findViewById(R.id.fl_top_bar)));
-//        persistentMounts.put("drawer",     new Mount("drawer",     findViewById(R.id.fl_drawer)));
-//        persistentMounts.put("end_drawer", new Mount("end_drawer", findViewById(R.id.fl_end_drawer)));
-//        persistentMounts.put("overlay",     new Mount("overlay",     findViewById(R.id.fl_overlay)));
-        //two scaffold region
-        contentMount = new Mount("content", findViewById(R.id.fl_content));
-        persistentMounts.put("bottom_bar", new Mount("bottom_bar", findViewById(R.id.fl_bottom_bar)));
+        contentMount = new Mount("content", flContent);
+        persistentMounts.put("dock", new Mount("dock", flDock));
 
         // Read intent extras
         wsUrl               = getIntent().getStringExtra(EXTRA_WS_URL);
@@ -444,21 +433,7 @@ public class FlareClientActivity extends AppCompatActivity {
         buildAndConnectSocket(entryScreen);
     }
 
-//    @Override
-//    protected void onStop() {
-//        super.onStop();
-//        // Disconnect when app goes to background (saves battery, mirrors web onhide)
-//        Log.d(TAG, "onStop: pausing socket");
-//        if (socket != null) socket.onActivityPause();
-//    }
-//
-//    @Override
-//    protected void onStart() {
-//        super.onStart();
-//        // Reconnect when app returns to foreground
-//        Log.d(TAG, "onStart: resuming socket");
-//        if (socket != null) socket.onActivityResume();
-//    }
+
 
     @Override
     protected void onStop() {
@@ -534,6 +509,8 @@ public class FlareClientActivity extends AppCompatActivity {
                 .getBoolean(PREF_DARK_MODE, false);
         globalVarsController.putOrUpdate(new Variable.BooleanVariable("local_dark_mode", isDarkMode));
         initializedLocalVars.add("local_dark_mode");
+        globalVarsController.putOrUpdate(new Variable.BooleanVariable("local_wide_screen", wideDock));
+        initializedLocalVars.add("local_wide_screen");
 
         // Sync the window background NOW, before any screen renders — this is
         // what's visible during the slide transition, so it must match immediately.
@@ -543,6 +520,7 @@ public class FlareClientActivity extends AppCompatActivity {
         // through the transparent transition overlay the instant the old
         // screen is cleared, before the new screen has loaded.
         contentMount.container.setBackgroundColor(isDarkMode ? COLOR_BG_DARK : COLOR_BG_LIGHT);
+        persistentMounts.get("dock").container.setBackgroundColor(isDarkMode ? COLOR_DOCK_DARK : COLOR_DOCK_LIGHT);
 
         // ═══════════════════════════════════════════════════════════════
         //  LOCAL ENGINE SETUP
@@ -1704,28 +1682,12 @@ public class FlareClientActivity extends AppCompatActivity {
                 // doesn't flash the old theme's color.
                 getWindow().getDecorView().setBackgroundColor(next ? COLOR_BG_DARK : COLOR_BG_LIGHT);
                 contentMount.container.setBackgroundColor(next ? COLOR_BG_DARK : COLOR_BG_LIGHT);
+                persistentMounts.get("dock").container.setBackgroundColor(next ? COLOR_DOCK_DARK : COLOR_DOCK_LIGHT);
             });
             return; // local-only — no server push, no pending lock needed.
         }
 
-        // ═══════════════════════════════════════════════════════════════════
-        // local drawer / end_drawer open-close intercepts.
-        // Purely local UI state, same treatment as toggle_dark_mode.
-        // Intentionally NOT persisted (drawers start closed on every app
-        // launch — matches the web client's explicit comment on this point).
-        // ═══════════════════════════════════════════════════════════════════
-        if ("open_drawer".equals(eventType) || "close_drawer".equals(eventType)
-                || "open_end_drawer".equals(eventType) || "close_end_drawer".equals(eventType)) {
-            boolean isOpen = eventType.startsWith("open_");
-            String varName = eventType.endsWith("end_drawer") ? "local_end_drawer_open" : "local_drawer_open";
-
-            initializedLocalVars.add(varName); // Track that we set this locally
-
-            runOnUiThread(() -> globalVarsController.putOrUpdate(
-                    new Variable.BooleanVariable(varName, isOpen)
-            ));
-            return; // local-only — no server push, no pending lock needed.
-        }
+        
 
         // ── Guard: one event in flight at a time, PER-MOUNT ────────────────────
         //  guard against sourceMount.pendingActions, not the old
@@ -2253,33 +2215,7 @@ public class FlareClientActivity extends AppCompatActivity {
         runOnUiThread(() -> globalVarsController.putOrUpdate(new Variable.BooleanVariable(PENDING_VAR, false)));
     }
 
-    /**
-     * Re-join the current screen. Called by retry button in the transition overlay.
-     */
-//    private void retryCurrentScreen() {
-//        if (currentScreen == null) return;
-//        Log.d(TAG, "retryCurrentScreen: " + currentScreen);
-//
-//        if (currentChannel != null) {
-//            currentChannel.leave();
-//            currentChannel = null;
-//        }
-//        clearAllPendingActions();
-//
-//        String topic = "flare:" + currentScreen;
-//        currentChannel = socket.channel(topic, null);
-//
-//        currentChannel.on("init",          (p, r, jr) -> runOnUiThread(() -> handleInit(p)));
-//        currentChannel.on("patch",         (p, r, jr) -> runOnUiThread(() -> handlePatch(p)));
-//        currentChannel.on("layout_update", (p, r, jr) -> runOnUiThread(() -> handleLayoutUpdate(p)));
-//
-//        currentChannel.join()
-//                .receive("ok",      (p, r, jr) -> Log.d(TAG, "Retry joined: " + topic))
-//                .receive("error",   (p, r, jr) -> runOnUiThread(() -> transitionOverlay.showError(
-//                        "Could not reload screen: " + currentScreen, this::retryCurrentScreen)))
-//                .receive("timeout", (p, r, jr) -> runOnUiThread(() -> transitionOverlay.showError(
-//                        "Reload timed out.", this::retryCurrentScreen)));
-//    }
+
 
     // ═══════════════════════════════════════
     //  ACTIVITY RESULT PASSTHROUGH

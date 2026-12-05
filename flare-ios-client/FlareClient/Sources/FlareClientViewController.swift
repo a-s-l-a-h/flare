@@ -40,7 +40,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
 
     private var contentMount: Mount!
     private var persistentMounts = [String: Mount]()
-    private let ACTIVE_SCAFFOLD_REGIONS = ["bottom_bar"]
+    private let ACTIVE_SCAFFOLD_REGIONS = ["dock"]
 
     private var socket: PhoenixChannelClient.PhoenixSocket?
     public var wsUrl: String = ""
@@ -64,7 +64,13 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
     private var ambientIsland = AmbientIslandView()
         // Colour band under the home indicator so the bottom bar looks flush with the screen edge.
     private let bottomSafeAreaFill = UIView()
-    private var bottomBarHiddenObservation: NSKeyValueObservation?
+    private var dockHiddenObservation: NSKeyValueObservation?
+    private var mainStack = UIStackView()
+    private let flContent = UIView()
+    private let flDock = UIView()
+    private var dockBottomHeightConstraint: NSLayoutConstraint?
+    private var dockSidebarWidthConstraint: NSLayoutConstraint?
+    private var isWideScreen: Bool { traitCollection.horizontalSizeClass == .regular }
     private static let COLOR_BAR_LIGHT = UIColor.white                                            // matches bottom_bar.json (#ffffff)
     private static let COLOR_BAR_DARK  = UIColor(red: 28/255, green: 28/255, blue: 46/255, alpha: 1) // matches bottom_bar.json (#1c1c2e)
 
@@ -114,26 +120,28 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
     private func setupUI() {
         let isDarkMode = UserDefaults.standard.bool(forKey: PREF_DARK_MODE)
         let bgColor = isDarkMode ? Self.COLOR_BG_DARK : Self.COLOR_BG_LIGHT
+        let barColor = isDarkMode ? Self.COLOR_BAR_DARK : Self.COLOR_BAR_LIGHT
         view.backgroundColor = bgColor
 
-        let flContent = UIView()
         flContent.backgroundColor = bgColor
+        flContent.clipsToBounds = true
         flContent.setContentHuggingPriority(.defaultLow, for: .vertical)
+        flContent.setContentHuggingPriority(.defaultLow, for: .horizontal)
         flContent.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        flContent.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let flBottomBar = UIView()
-        flBottomBar.backgroundColor = bgColor
-        flBottomBar.setContentHuggingPriority(.required, for: .vertical)
-        flBottomBar.setContentCompressionResistancePriority(.required, for: .vertical)
+        flDock.backgroundColor = barColor
+        flDock.setContentHuggingPriority(.required, for: .vertical)
+        flDock.setContentCompressionResistancePriority(.required, for: .vertical)
         // .defaultHigh (750), NOT .required: UIStackView's hiding constraint (1000) must win
-        // when the bar is hidden, otherwise Auto Layout reports a conflict.
-        let bottomMinHeight = flBottomBar.heightAnchor.constraint(greaterThanOrEqualToConstant: 64)
-        bottomMinHeight.priority = .defaultHigh
-        bottomMinHeight.isActive = true
+        let bottomH = flDock.heightAnchor.constraint(greaterThanOrEqualToConstant: 64)
+        bottomH.priority = .defaultHigh
+        dockBottomHeightConstraint = bottomH
+        let sideW = flDock.widthAnchor.constraint(equalToConstant: 96)
+        sideW.priority = .defaultHigh
+        dockSidebarWidthConstraint = sideW
 
-        // A vertical stack collapses a hidden arranged subview (like Android View.GONE / CSS display:none).
-        let mainStack = UIStackView(arrangedSubviews: [flContent, flBottomBar])
-        mainStack.axis = .vertical
+        mainStack = UIStackView(arrangedSubviews: [flContent, flDock])
         mainStack.alignment = .fill
         mainStack.distribution = .fill
         mainStack.translatesAutoresizingMaskIntoConstraints = false
@@ -142,17 +150,17 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         transitionOverlay.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(transitionOverlay)
 
-        // Island added LAST so it renders above the overlay (Android: elevation 12).
+        // Island added LAST so it renders above the overlay
         ambientIsland.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(ambientIsland)
 
         NSLayoutConstraint.activate([
             mainStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            mainStack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            mainStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             mainStack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             mainStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
-            ambientIsland.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            ambientIsland.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
             ambientIsland.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
             transitionOverlay.topAnchor.constraint(equalTo: view.topAnchor),
@@ -161,10 +169,9 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             transitionOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
 
-                flContent.clipsToBounds = true
-
+        // Colour band under the home indicator (phone / bottom-dock mode only)
         bottomSafeAreaFill.translatesAutoresizingMaskIntoConstraints = false
-        bottomSafeAreaFill.backgroundColor = isDarkMode ? Self.COLOR_BAR_DARK : Self.COLOR_BAR_LIGHT
+        bottomSafeAreaFill.backgroundColor = barColor
         view.insertSubview(bottomSafeAreaFill, at: 0)
         NSLayoutConstraint.activate([
             bottomSafeAreaFill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
@@ -172,19 +179,58 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             bottomSafeAreaFill.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bottomSafeAreaFill.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
-        // Hide the band whenever the bar is hidden (scaffold hide, error overlay, etc.)
-        bottomBarHiddenObservation = flBottomBar.observe(\.isHidden, options: [.initial, .new]) { [weak self] bar, _ in
-            self?.bottomSafeAreaFill.isHidden = bar.isHidden
+        dockHiddenObservation = flDock.observe(\.isHidden, options: [.initial, .new]) { [weak self] dock, _ in
+            guard let self = self else { return }
+            self.bottomSafeAreaFill.isHidden = self.isWideScreen || dock.isHidden
         }
 
         contentMount = Mount(region: "content", container: flContent)
-        persistentMounts["bottom_bar"] = Mount(region: "bottom_bar", container: flBottomBar)
+        persistentMounts["dock"] = Mount(region: "dock", container: flDock)
 
         transitionOverlay.ambientIsland = ambientIsland
         transitionOverlay.onSignOut = { [weak self] in self?.clearStorage() }
-        transitionOverlay.onErrorShown = { [weak self] in self?.hideScaffold("bottom_bar") }
-        transitionOverlay.onErrorHidden = { [weak self] in self?.showScaffold("bottom_bar") }
+        transitionOverlay.onErrorShown = { [weak self] in
+            guard let self = self else { return }
+            self.ACTIVE_SCAFFOLD_REGIONS.forEach { self.hideScaffold($0) }
+        }
+        transitionOverlay.onErrorHidden = { [weak self] in
+            guard let self = self else { return }
+            self.ACTIVE_SCAFFOLD_REGIONS.forEach { self.showScaffold($0) }
+        }
+
+        updateResponsiveDockLayout()
         ambientIsland.setupInitialHeroState()
+    }
+
+    /// Phone / compact width: dock at the bottom. Regular width (iPad): dock as a left sidebar.
+    private func updateResponsiveDockLayout() {
+        let wide = isWideScreen
+        mainStack.axis = wide ? .horizontal : .vertical
+
+        mainStack.removeArrangedSubview(flDock)
+        mainStack.removeArrangedSubview(flContent)
+        if wide {
+            mainStack.addArrangedSubview(flDock)
+            mainStack.addArrangedSubview(flContent)
+        } else {
+            mainStack.addArrangedSubview(flContent)
+            mainStack.addArrangedSubview(flDock)
+        }
+
+        dockBottomHeightConstraint?.isActive = !wide
+        dockSidebarWidthConstraint?.isActive = wide
+        bottomSafeAreaFill.isHidden = wide || flDock.isHidden
+
+        if variablesStorage != nil, variableTypes["local_wide_screen"] != nil {
+            updateVariable(name: "local_wide_screen", value: wide)
+        }
+    }
+
+    public override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if previous?.horizontalSizeClass != traitCollection.horizontalSizeClass {
+            updateResponsiveDockLayout()
+        }
     }
 
     private func setupGestures() {
@@ -207,6 +253,9 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         variableTypes[Self.PENDING_VAR] = "boolean"
         variableTypes["local_dark_mode"] = "boolean"
         initializedLocalVars.insert("local_dark_mode")
+        globalVariables[DivVariableName(rawValue: "local_wide_screen")] = .bool(isWideScreen)
+        variableTypes["local_wide_screen"] = "boolean"
+        initializedLocalVars.insert("local_wide_screen")
         commitVariables(triggerUpdate: false)
 
         let paneContext = NativePaneContextImpl(controller: self)
@@ -702,18 +751,8 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             let newColor = next ? Self.COLOR_BG_DARK : Self.COLOR_BG_LIGHT
             view.backgroundColor = newColor
             contentMount.container.backgroundColor = newColor
-            persistentMounts["bottom_bar"]?.container.backgroundColor = newColor
+            persistentMounts["dock"]?.container.backgroundColor = next ? Self.COLOR_BAR_DARK : Self.COLOR_BAR_LIGHT
             bottomSafeAreaFill.backgroundColor = next ? Self.COLOR_BAR_DARK : Self.COLOR_BAR_LIGHT
-            return
-        }
-
-        if eventType == "open_drawer" || eventType == "close_drawer" ||
-           eventType == "open_end_drawer" || eventType == "close_end_drawer" {
-            let isOpen = eventType.hasPrefix("open_")
-            let varName = eventType.hasSuffix("end_drawer") ? "local_end_drawer_open" : "local_drawer_open"
-            initializedLocalVars.insert(varName)
-            variableTypes[varName] = "boolean"
-            updateVariable(name: varName, value: isOpen)
             return
         }
 

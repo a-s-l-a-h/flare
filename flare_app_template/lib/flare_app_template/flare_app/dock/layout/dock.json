@@ -1,0 +1,110 @@
+{
+  "card": {
+    "log_id": "dock_screen",
+    "states": [
+      {
+        "state_id": 0,
+        "div": {
+          "type": "container",
+          "orientation": "vertical",
+          "width": { "type": "match_parent" },
+          "height": { "type": "wrap_content" },
+          "visibility": "@{flare_dock_visible ? 'visible' : 'gone'}",
+          "background": [{ "type": "solid", "color": "@{local_dark_mode ? '#1c1c2e' : '#ffffff'}" }],
+          "items": [
+            {
+              "type": "container",
+              "orientation": "horizontal",
+              "width": { "type": "match_parent" },
+              "height": { "type": "fixed", "value": 64 },
+              "visibility": "@{local_wide_screen ? 'gone' : 'visible'}",
+              "content_alignment_vertical": "center",
+              "items": [
+                {
+                  "type": "container",
+                  "orientation": "vertical",
+                  "width": { "type": "match_parent" },
+                  "weight": 1,
+                  "content_alignment_horizontal": "center",
+                  "items": [
+                    { "type": "text", "text": "🏠", "font_size": 20, "text_alignment_horizontal": "center" },
+                    {
+                      "type": "text", "text": "Home", "font_size": 11, "font_weight": "bold",
+                      "text_alignment_horizontal": "center",
+                      "text_color": "@{flare_active_tab == 'home' ? '#8e44ad' : (local_dark_mode ? '#9090a8' : '#888888')}"
+                    }
+                  ],
+                  "action": { "log_id": "btn_dock_home", "url": "flare://action?flare_action=tab_tap&tab=home" }
+                },
+                {
+                  "type": "container",
+                  "orientation": "vertical",
+                  "width": { "type": "match_parent" },
+                  "weight": 1,
+                  "content_alignment_horizontal": "center",
+                  "items": [
+                    { "type": "text", "text": "🔢", "font_size": 20, "text_alignment_horizontal": "center" },
+                    {
+                      "type": "text", "text": "Counter", "font_size": 11, "font_weight": "bold",
+                      "text_alignment_horizontal": "center",
+                      "text_color": "@{flare_active_tab == 'counter' ? '#8e44ad' : (local_dark_mode ? '#9090a8' : '#888888')}"
+                    }
+                  ],
+                  "action": { "log_id": "btn_dock_counter", "url": "flare://action?flare_action=tab_tap&tab=counter" }
+                }
+              ]
+            },
+            {
+              "type": "container",
+              "orientation": "vertical",
+              "width": { "type": "match_parent" },
+              "height": { "type": "wrap_content" },
+              "visibility": "@{local_wide_screen ? 'visible' : 'gone'}",
+              "paddings": { "top": 24, "bottom": 24, "left": 8, "right": 8 },
+              "items": [
+                {
+                  "type": "container",
+                  "orientation": "vertical",
+                  "width": { "type": "match_parent" },
+                  "content_alignment_horizontal": "center",
+                  "paddings": { "top": 10, "bottom": 10 },
+                  "margins": { "bottom": 12 },
+                  "border": { "corner_radius": 12 },
+                  "background": [{ "type": "solid", "color": "@{flare_active_tab == 'home' ? (local_dark_mode ? '#2a223d' : '#f3eaf9') : '#00000000'}" }],
+                  "items": [
+                    { "type": "text", "text": "🏠", "font_size": 20, "text_alignment_horizontal": "center", "margins": { "bottom": 4 } },
+                    {
+                      "type": "text", "text": "Home", "font_size": 12, "font_weight": "bold",
+                      "text_alignment_horizontal": "center",
+                      "text_color": "@{flare_active_tab == 'home' ? '#8e44ad' : (local_dark_mode ? '#9090a8' : '#6b7280')}"
+                    }
+                  ],
+                  "action": { "log_id": "btn_side_home", "url": "flare://action?flare_action=tab_tap&tab=home" }
+                },
+                {
+                  "type": "container",
+                  "orientation": "vertical",
+                  "width": { "type": "match_parent" },
+                  "content_alignment_horizontal": "center",
+                  "paddings": { "top": 10, "bottom": 10 },
+                  "border": { "corner_radius": 12 },
+                  "background": [{ "type": "solid", "color": "@{flare_active_tab == 'counter' ? (local_dark_mode ? '#2a223d' : '#f3eaf9') : '#00000000'}" }],
+                  "items": [
+                    { "type": "text", "text": "🔢", "font_size": 20, "text_alignment_horizontal": "center", "margins": { "bottom": 4 } },
+                    {
+                      "type": "text", "text": "Counter", "font_size": 12, "font_weight": "bold",
+                      "text_alignment_horizontal": "center",
+                      "text_color": "@{flare_active_tab == 'counter' ? '#8e44ad' : (local_dark_mode ? '#9090a8' : '#6b7280')}"
+                    }
+                  ],
+                  "action": { "log_id": "btn_side_counter", "url": "flare://action?flare_action=tab_tap&tab=counter" }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "templates": {}
+}

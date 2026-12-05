@@ -1,8 +1,10 @@
 defmodule FlareAppTemplate.FlareApp.FlareRouter do
   use Flare.Router
 
-  screen "home",    FlareAppTemplate.FlareApp.Screens.Home,    scaffold: [:bottom_bar]
-  screen "counter", FlareAppTemplate.FlareApp.Screens.Counter, scaffold: [:bottom_bar]
+  screen "home",    FlareAppTemplate.FlareApp.Screens.Home,    dock: true
+  screen "counter", FlareAppTemplate.FlareApp.Screens.Counter, dock: true
+  # Full-screen example (hides the dock):
+  # screen "poster", FlareAppTemplate.FlareApp.Screens.Poster, dock: false
 
-  screen "bottom_bar", FlareAppTemplate.FlareApp.Scaffold.BottomBar, region: :bottom_bar
+  screen "dock", FlareAppTemplate.FlareApp.Dock
 end

@@ -64,6 +64,7 @@ public class TransitionOverlayView extends FrameLayout {
     private Runnable timeoutRunnable = null;
     private Runnable onRetry = null;
     private boolean visible = false;
+    private boolean errorVisible = false;
 
     public TransitionOverlayView(Context context) {
         this(context, null);
@@ -175,6 +176,7 @@ public class TransitionOverlayView extends FrameLayout {
         visible = true;
         setVisibility(View.VISIBLE);
 
+        errorVisible = true;
         if (onErrorShown != null) onErrorShown.run();
 
         progressBar.setVisibility(View.GONE);
@@ -221,6 +223,7 @@ public class TransitionOverlayView extends FrameLayout {
         visible = true;
         setVisibility(View.VISIBLE);
 
+        errorVisible = true;
         if (onErrorShown != null) onErrorShown.run();
 
         progressBar.setVisibility(View.GONE);
@@ -291,7 +294,10 @@ public class TransitionOverlayView extends FrameLayout {
         cancelTimeout();
         if (ambientIsland != null) ambientIsland.setLoading(false);
 
-        if (onErrorHidden != null) onErrorHidden.run();
+        if (errorVisible) {
+            errorVisible = false;
+            if (onErrorHidden != null) onErrorHidden.run();
+        }
 
         connectionLostContainer.setVisibility(View.GONE);
         connectionLostContainer.removeAllViews();

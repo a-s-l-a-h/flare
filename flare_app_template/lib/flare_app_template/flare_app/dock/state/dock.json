@@ -1,0 +1,8 @@
+{
+  "variables": [
+    { "name": "flare_dock_visible", "type": "boolean", "value": true },
+    { "name": "flare_active_tab", "type": "string", "value": "home" },
+    { "name": "local_dark_mode", "type": "boolean", "value": false },
+    { "name": "local_wide_screen", "type": "boolean", "value": false }
+  ]
+}

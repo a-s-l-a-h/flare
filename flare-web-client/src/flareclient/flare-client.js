@@ -101,6 +101,7 @@ class TransitionOverlay {
     this.timeoutHandle = null;
     this.onErrorShown  = null;
     this.onErrorHidden = null;
+    this.errorVisible = false;
   }
 
   setOnErrorVisibilityListener(onShown, onHidden) {
@@ -145,6 +146,7 @@ class TransitionOverlay {
 
     if (this.connectionLostEl) this.connectionLostEl.style.display = "none";
 
+    this.errorVisible = true;
     if (this.onErrorShown) this.onErrorShown();
 
     this.errorMsgEl.textContent = message;
@@ -167,6 +169,7 @@ class TransitionOverlay {
     this.errorEl.style.display = "none";
 
     AmbientIsland.setLoading(false);
+    this.errorVisible = true;
     if (this.onErrorShown) this.onErrorShown();
 
     if (this.connectionLostEl) this.connectionLostEl.style.display = "block";
@@ -193,6 +196,7 @@ class TransitionOverlay {
   forceHide() {
     this._clearTimeout();
     this.visible = false;
+    this.errorVisible = false;
     AmbientIsland.setLoading(false);
     this.resetFallback();
     this.el.style.display = "none";
@@ -212,7 +216,10 @@ class TransitionOverlay {
   _doHide() {
     this.visible = false;
     AmbientIsland.setLoading(false);
-    if (this.onErrorHidden) this.onErrorHidden();
+    if (this.errorVisible) {
+      this.errorVisible = false;
+      if (this.onErrorHidden) this.onErrorHidden();
+    }
     this.resetFallback();
     this.el.style.display = "none";
   }
@@ -244,8 +251,8 @@ export class FlareClient {
     // Mirrors Android's TransitionOverlayView.
     this.transitionOverlay = new TransitionOverlay();
     this.transitionOverlay.setOnErrorVisibilityListener(
-      () => this._setScaffoldVisible("bottom_bar", false),
-      () => this._setScaffoldVisible("bottom_bar", true)
+      () => this.scaffoldRegions.forEach(r => this._setScaffoldVisible(r, false)),
+      () => this.scaffoldRegions.forEach(r => this._setScaffoldVisible(r, true))
     );
 
     // Set right before we intentionally call socket.disconnect() (logout),
@@ -290,6 +297,11 @@ export class FlareClient {
     const isDark = localStorage.getItem("local_dark_mode") === "true";
     this._setVariable("local_dark_mode", "boolean", isDark);
     this._syncBackgroundColor(isDark);
+    const wideMq = window.matchMedia("(min-width: 768px)");
+    this._setVariable("local_wide_screen", "boolean", wideMq.matches);
+    const onWideChange = (e) => this._setVariable("local_wide_screen", "boolean", e.matches);
+    if (wideMq.addEventListener) wideMq.addEventListener("change", onWideChange);
+    else wideMq.addListener(onWideChange);
 
     this.debug = true;
 
@@ -320,6 +332,9 @@ export class FlareClient {
   // cleared, before the new screen has loaded.
   _syncBackgroundColor(isDark) {
     this.content.el.style.backgroundColor = isDark ? COLOR_BG_DARK : COLOR_BG_LIGHT;
+    // The dock container paints its own background so the sidebar looks full-height
+    const dock = document.getElementById("flare-dock");
+    if (dock) dock.style.backgroundColor = isDark ? "#1c1c2e" : "#ffffff";
   }
 
   // ---------------------------------------------------------------------------
@@ -901,10 +916,7 @@ export class FlareClient {
         // same treatment as toggle_dark_mode. No server round trip, no pending
         // guard, no channel push. Intentionally not persisted to localStorage
         // (unlike dark mode) — drawers should start closed on reload.
-        if (eventType === "open_drawer")       { this._setVariable("local_drawer_open", "boolean", true);  return; }
-        if (eventType === "close_drawer")      { this._setVariable("local_drawer_open", "boolean", false); return; }
-        if (eventType === "open_end_drawer")   { this._setVariable("local_end_drawer_open", "boolean", true);  return; }
-        if (eventType === "close_end_drawer")  { this._setVariable("local_end_drawer_open", "boolean", false); return; }
+
 
         // Check if this is a local native action (camera, QR, GPS etc)
         const nativeAction = payload.local_flare_native_action;
@@ -1058,60 +1070,6 @@ export class FlareClient {
   // of which mount's channel the command arrived on. This lets a bottom-bar 
   // tap route navigation to the main content area.
   // ---------------------------------------------------------------------------
-  // _executeCommand(cmd) {
-  //   this.log(`⚡ Command: ${cmd.type}`, cmd.payload);
-
-  //   switch (cmd.type) {
-  //     case "navigate":
-  //       this.navigateTo(cmd.payload.screen, cmd.payload.params || {});
-  //       break;
-
-  //     case "show_alert":
-  //       alert(`${cmd.payload.title}\n\n${cmd.payload.message}`);
-  //       break;
-      
-  //     case "store_token": {
-  //       // Server can still refresh/rotate a token mid-session.
-  //       localStorage.setItem("flare_token", cmd.payload.token);
-  //       this.token = cmd.payload.token;
-  //       this.log("Token refreshed by server");
-  //       break;
-  //     }
-      
-  //     case "clear_storage":
-  //       // Logout — clear token then redirect to login page.
-  //       localStorage.removeItem("flare_token");
-  //       this.token = null;
-  //       this._handleAuthFailure();
-  //       break;
-
-  //     case "haptic":
-  //       if (navigator.vibrate) navigator.vibrate(50);
-  //       break;
-
-  //     case "hide_scaffold":
-  //       this._setScaffoldVisible(cmd.payload.region, false);
-  //       break;
-
-  //           case "show_scaffold":
-  //       this._setScaffoldVisible(cmd.payload.region, true);
-  //       break;
-
-  //     case "run_task": {
-  //       const taskId = cmd.payload.task;
-  //       const taskParams = cmd.payload.params || {};
-  //       if (taskId) {
-  //         dispatchClientTask(taskId, taskParams);
-  //       } else {
-  //         console.warn("[Flare] run_task command missing 'task' identifier.");
-  //       }
-  //       break;
-  //     }
-
-  //     default:
-  //       console.warn(`[Flare] Unknown command: ${cmd.type}`);
-  //   }
-  // }
 
   // ---------------------------------------------------------------------------
   // _clearAllPending — clear every currently in-flight per-action pending var

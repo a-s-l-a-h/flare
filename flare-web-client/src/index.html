@@ -7,58 +7,67 @@
   <link rel="stylesheet" href="/assets/app.css">
   <script defer src="/assets/app.js"></script>
   <style>
-  /* Exclude inputs from user-select: none so typing works */
   *:not(input):not(textarea) {
     touch-action: manipulation !important;
     user-select: none !important;
     -webkit-user-select: none !important;
     -webkit-tap-highlight-color: transparent !important;
   }
-  
-  #flare-overlay, #flare-overlay > div,
-  #flare-drawer, #flare-drawer > div,
-  #flare-end_drawer, #flare-end_drawer > div {
-    pointer-events: none;
+
+  #flare-app {
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    position: fixed;
+    top: 0; bottom: 0; left: 0; right: 0;
+    overflow: hidden;
+    display: none;
+    flex-direction: column;
   }
 
-  /* 3. Catch clicks ONLY on the actual DivKit contents when they are visible */
-  #flare-overlay > div > div,
-  #flare-drawer > div > div,
-  #flare-end_drawer > div > div {
-    pointer-events: auto;
+  /* Small screens: content on top, dock at the bottom */
+  #flare-root {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    position: relative;
+    order: 1;
   }
-</style>
+
+  #flare-dock {
+    flex-shrink: 0;
+    order: 2;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* Big screens: dock becomes a left sidebar, content takes the rest */
+  @media (min-width: 768px) {
+    #flare-app { flex-direction: row; }
+    #flare-dock {
+      order: 0;
+      width: 96px;
+      height: 100%;
+      padding-bottom: 0;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-left: env(safe-area-inset-left, 0px);
+      box-sizing: content-box;
+    }
+  }
+  </style>
 </head>
 <body style="margin:0;padding:0;background:#0f0f1a;font-family:sans-serif;height:100%;overflow:hidden;">
 
   <div id="flare-login" style="display:none;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:24px;"></div>
 
-  <!-- High-Polish Ambient Island (Mirroring Android AmbientIslandView) -->
-  <div id="flare-ambient-island">
-    <div id="flare-island-idle">
-      <div id="flare-island-idle-dot"></div>
-      <div id="flare-island-idle-label">Flare</div>
-    </div>
-    <div id="flare-island-active">
-      <div class="flare-island-orbs-row">
-        <div class="flare-orb flare-orb-1"></div>
-        <div class="flare-orb flare-orb-2"></div>
-        <div class="flare-orb flare-orb-3"></div>
-      </div>
-      <div class="flare-island-beam-track">
-        <div class="flare-island-beam"></div>
-      </div>
-    </div>
+  <!-- Ambient island (canvas drawn by ambient-island.js) -->
+  <canvas id="flare-ambient-island"></canvas>
+
+  <div id="flare-app">
+    <div id="flare-root"></div>
+    <div id="flare-dock"></div>
   </div>
 
-  <div id="flare-app" style="width:100%;height:100%;height:100dvh;position:fixed;top:0;bottom:0;left:0;right:0;overflow:hidden;display:none;flex-direction:column;">
-    <div id="flare-top_bar" style="flex-shrink:0;padding-top:env(safe-area-inset-top, 0px);"></div>
-    <div id="flare-root" style="flex:1;min-height:0;overflow:hidden;position:relative;"></div>
-    <div id="flare-bottom_bar" style="flex-shrink:0;padding-bottom:env(safe-area-inset-bottom, 0px);"></div>
-  </div>
-
-  <!-- Transition overlay — Lottie animation shown during content navigation.
-       Old screen stays visible underneath (mirrors Android TransitionOverlayView). -->
   <div id="flare-transition-overlay" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;z-index:800;align-items:center;justify-content:center;">
     <div id="flare-transition-connection-lost" style="display:none;position:absolute;top:0;left:0;width:100%;height:100%;"></div>
     <div id="flare-transition-lottie" style="position:absolute;top:0;left:0;width:100%;height:0px;overflow:hidden;background:rgba(255,255,255,0.15);"></div>
@@ -71,42 +80,15 @@
     </div>
   </div>
 
-  <!-- Off-canvas overlays. Same pointer-events pattern as #flare-overlay: the
-       wrapper is click-through, only the actual rendered DivKit content
-       (once visible) catches taps. Each region's own layout JSON controls
-       its own internal visibility/animation (e.g. "@{flare_drawer_open ? ...}"). -->
-  <div id="flare-drawer" style="pointer-events:none;position:fixed;top:0;left:0;width:100%;height:100%;z-index:900;overflow:hidden;"></div>
-  <div id="flare-end_drawer" style="pointer-events:none;position:fixed;top:0;left:0;width:100%;height:100%;z-index:900;overflow:hidden;"></div>
-  <div id="flare-overlay" style="pointer-events:none;position:fixed;top:0;left:0;width:100%;height:100%;z-index:1000;overflow:hidden;"></div>
-
-  <!-- all 6 scaffold reference
   <script>
     window.__flare__ = {
       wsUrl: "/socket",
       token: null,
       entryScreen: "home",
       persistentScreens: [
-        { screen: "bottom_bar", region: "bottom_bar" },
-        { screen: "overlay",     region: "overlay" },
-        { screen: "top_bar",    region: "top_bar" },
-        { screen: "drawer",     region: "drawer" },
-        { screen: "end_drawer", region: "end_drawer" }
+        { screen: "dock", region: "dock" }
       ],
-      scaffoldRegions: ["bottom_bar", "top_bar", "drawer", "end_drawer"]
-    };
-  </script>
-  -->
-
-  <!-- Active 2-region config -->
-  <script>
-    window.__flare__ = {
-      wsUrl: "/socket",
-      token: null,
-      entryScreen: "home",
-      persistentScreens: [
-        { screen: "bottom_bar", region: "bottom_bar" }
-      ],
-      scaffoldRegions: ["bottom_bar"]
+      scaffoldRegions: ["dock"]
     };
   </script>
 </body>

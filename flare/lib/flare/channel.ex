@@ -243,12 +243,28 @@ defmodule Flare.Channel do
       # visible — e.g. [:bottom_bar, :top_bar]), or nil if the screen didn't declare one.
       # nil is intentionally distinct from [] — nil tells the client "don't touch scaffold
       # visibility, leave whatever it currently has"; [] tells it "hide every scaffold region".
-      defp get_router_scaffold(router, screen_name) do
-        Enum.find_value(router.registered_screens(), nil, fn
-          {^screen_name, _module, opts} -> Keyword.get(opts, :scaffold, nil)
-          _                             -> nil
-        end)
-      end
+  # dock: true  -> ["dock"]   (show dock)
+  # dock: false -> []         (hide dock)
+  # scaffold: [...] still honoured for backward compatibility
+  # neither     -> nil        (client leaves dock as-is)
+  defp get_router_scaffold(router, screen_name) do
+    Enum.find_value(router.registered_screens(), nil, fn
+      {^screen_name, _module, opts} ->
+        cond do
+          Keyword.has_key?(opts, :dock) ->
+            if Keyword.get(opts, :dock), do: [:dock], else: []
+
+          Keyword.has_key?(opts, :scaffold) ->
+            Keyword.get(opts, :scaffold)
+
+          true ->
+            nil
+        end
+
+      _ ->
+        nil
+    end)
+  end
 
   # Calls the configured role_resolver to get the user's role,
   # then checks if it's in the allowed list.

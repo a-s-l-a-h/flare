@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0E0E14">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal">
+
+        <FrameLayout
+            android:id="@+id/fl_dock"
+            android:layout_width="96dp"
+            android:layout_height="match_parent" />
+
+        <FrameLayout
+            android:id="@+id/fl_content"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1" />
+
+    </LinearLayout>
+
+    <dev.flareframework.client.TransitionOverlayView
+        android:id="@+id/transition_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <dev.flareframework.client.island.AmbientIslandView
+        android:id="@+id/ambient_island"
+        android:layout_width="156dp"
+        android:layout_height="40dp"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="4dp"
+        android:elevation="12dp" />
+
+</FrameLayout>

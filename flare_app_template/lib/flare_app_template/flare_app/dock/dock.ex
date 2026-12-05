@@ -1,11 +1,11 @@
-defmodule FlareAppTemplate.FlareApp.Scaffold.BottomBar do
+defmodule FlareAppTemplate.FlareApp.Dock do
   use Flare.Screen
   screen_dir __DIR__
-  use_cache true #set false in development time
+  use_cache true # set false in development time
 
   @impl true
   def mount(_params, socket) do
-    {:ok, assign(socket, flare_bottom_bar_visible: true, flare_active_tab: "home")}
+    {:ok, assign(socket, flare_dock_visible: true, flare_active_tab: "home")}
   end
 
   @impl true

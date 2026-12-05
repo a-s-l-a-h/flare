@@ -10,7 +10,7 @@ config :flare_app_template, FlareAppTemplate.Http.Endpoint,
 
 config :flare,
   router:         FlareAppTemplate.FlareApp.FlareRouter,
-  global_keys:    [:flare_overlay_visible, :flare_active_tab],
+  global_keys:    [:flare_active_tab],
   enable_logging: true,
   endpoint:       FlareAppTemplate.Http.Endpoint,
   # ⬇️ NOW IT POINTS DIRECTLY TO THE USER MODEL ⬇️
