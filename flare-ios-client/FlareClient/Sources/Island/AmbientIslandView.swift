@@ -1,34 +1,42 @@
 import UIKit
 
-/// Two-marble "rubber bumper" island. Same public API as before.
+/// Top-right flush neon spinner island. Full-screen, non-interactive layer.
+/// Idle: hidden. Loading: slides out flush from the right edge below the status bar and spins.
+/// Boot: centered pill -> right edge -> up to the dock -> tucks away.
+/// Public API (unchanged): setupInitialHeroState(), flyToTop(), setLoading(_:).
 public final class AmbientIslandView: UIView {
-    private let idleW: CGFloat = 90, activeW: CGFloat = 156, capH: CGFloat = 34
-    private let viewW: CGFloat = 156, viewH: CGFloat = 40
-    private let period: CGFloat = 1.06
-    private let minDisplayMs: TimeInterval = 0.6
 
-    private let fillColor = UIColor(red: 24/255, green: 24/255, blue: 32/255, alpha: 0.95)
-    private let strokeColor = UIColor.white.withAlphaComponent(0.19)
-    private let inkColor = UIColor(red: 242/255, green: 242/255, blue: 246/255, alpha: 1)
-    private let emberColor = UIColor(red: 235/255, green: 130/255, blue: 80/255, alpha: 1)
+    private let activeW: CGFloat = 46, activeH: CGFloat = 34, centerW: CGFloat = 44
+    private let idleW: CGFloat = 24, idleH: CGFloat = 26
+    private let dockGap: CGFloat = 8
+    private let minDisplay: TimeInterval = 0.6
 
-    public private(set) var isLoading: Bool = false
-    private var isHeroCentered = false
-    private var loadStartTime: TimeInterval = 0
-    private var pendingExitWorkItem: DispatchWorkItem?
+    private let fillColor = UIColor(red: 22/255, green: 22/255, blue: 29/255, alpha: 0.96)
+    private let strokeColor = UIColor.white.withAlphaComponent(0.14)
+    private let neonRGB: (CGFloat, CGFloat, CGFloat) = (0, 225/255, 1)
 
-    // physics (points)
-    private var capW: CGFloat = 90, velW: CGFloat = 0
-    private var bL: CGFloat = 0, vBL: CGFloat = 0, bR: CGFloat = 0, vBR: CGFloat = 0
-    private var rec: CGFloat = 0, vRec: CGFloat = 0
-    private var leftRipple: CGFloat = 0, rightRipple: CGFloat = 0, centerImpact: CGFloat = 0
-    private var blend: CGFloat = 0, clock: CGFloat = 0, lastPhase: CGFloat = 0, phase: CGFloat = 0
+    private enum Boot { case none, center, toRight, snap, toTop, hold }
+
+    public private(set) var isLoading = false
+    private var wantLoading = false
+    private var heroCentered = false
+    private var flyRequested = false
+    private var loadStart: TimeInterval = 0
+    private var pendingExit: DispatchWorkItem?
+    private var boot: Boot = .none
+    private var bootTimer: CGFloat = 0
+
+    private var placed = false
+    private var emerge: CGFloat = 0, velEmerge: CGFloat = 0
+    private var capLeftX: CGFloat = 0, capCy: CGFloat = 0
+    private var capW: CGFloat = 24, capH: CGFloat = 26
+    private var flush: CGFloat = 1, spinClock: CGFloat = 0, activeBlend: CGFloat = 0, visAlpha: CGFloat = 0
 
     private var displayLink: CADisplayLink?
     private var lastTimestamp: CFTimeInterval = 0
 
     public init() {
-        super.init(frame: CGRect(x: 0, y: 0, width: 156, height: 40))
+        super.init(frame: .zero)
         setup()
     }
 
@@ -41,10 +49,8 @@ public final class AmbientIslandView: UIView {
         backgroundColor = .clear
         isOpaque = false
         isUserInteractionEnabled = false
-        clipsToBounds = false
+        clipsToBounds = true   // nothing may bleed past the screen edge
     }
-
-    public override var intrinsicContentSize: CGSize { CGSize(width: viewW, height: viewH) }
 
     deinit { displayLink?.invalidate() }
 
@@ -53,57 +59,60 @@ public final class AmbientIslandView: UIView {
         if window == nil { stopLink() } else if isBusy() { startLink() }
     }
 
-    // MARK: - Public API (unchanged)
+    // MARK: - Public API
 
+    /// Boot: neon pill centered until flyToTop() is called.
     public func setupInitialHeroState() {
-        isHeroCentered = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let superview = self.superview else { return }
-            let height = superview.bounds.height > 0 ? superview.bounds.height : UIScreen.main.bounds.height
-            self.transform = CGAffineTransform(translationX: 0, y: (height / 2) - 50)
-                .scaledBy(x: 1.15, y: 1.15)
-            self.setLoading(true)
-        }
+        pendingExit?.cancel(); pendingExit = nil
+        heroCentered = true
+        flyRequested = false
+        boot = .center
+        bootTimer = 0
+        wantLoading = false
+        isLoading = false
+        emerge = 1; velEmerge = 0
+        spinClock = 0
+        flush = 0
+        placed = true
+        capW = centerW; capH = activeH
+        capLeftX = bounds.width / 2 - centerW / 2
+        capCy = bounds.height / 2
+        startLink()
     }
 
+    /// Content ready: right edge -> flush -> up to the dock -> tuck away.
     public func flyToTop() {
-        guard isHeroCentered else { return }
-        isHeroCentered = false
-
-        UIView.animate(withDuration: 0.52, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.5, options: .curveEaseOut, animations: {
-            self.transform = .identity
-        }) { _ in
-            self.stopLoadingGracefully()
-        }
+        guard heroCentered else { return }
+        heroCentered = false
+        flyRequested = true
+        startLink()
     }
 
     public func setLoading(_ loading: Bool) {
+        if boot != .none { wantLoading = loading; return }
         if isLoading == loading { return }
-        pendingExitWorkItem?.cancel()
-        pendingExitWorkItem = nil
+        pendingExit?.cancel(); pendingExit = nil
 
         if loading {
             isLoading = true
-            loadStartTime = Date().timeIntervalSince1970
-            clock = 0
-            lastPhase = 0
+            loadStart = Date().timeIntervalSince1970
+            spinClock = 0
             startLink()
         } else {
-            if isHeroCentered { return }
-            let elapsed = Date().timeIntervalSince1970 - loadStartTime
-            if elapsed < minDisplayMs {
-                let item = DispatchWorkItem { [weak self] in self?.stopLoadingGracefully() }
-                pendingExitWorkItem = item
-                DispatchQueue.main.asyncAfter(deadline: .now() + (minDisplayMs - elapsed), execute: item)
+            let elapsed = Date().timeIntervalSince1970 - loadStart
+            if elapsed < minDisplay {
+                let item = DispatchWorkItem { [weak self] in
+                    self?.isLoading = false
+                    self?.pendingExit = nil
+                    self?.startLink()
+                }
+                pendingExit = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + (minDisplay - elapsed), execute: item)
             } else {
-                stopLoadingGracefully()
+                isLoading = false
+                startLink()
             }
         }
-    }
-
-    private func stopLoadingGracefully() {
-        isLoading = false
-        startLink()
     }
 
     // MARK: - Frame loop
@@ -136,176 +145,184 @@ public final class AmbientIslandView: UIView {
     }
 
     private func isBusy() -> Bool {
-        let target = isLoading ? activeW : idleW
-        return isLoading || blend > 0.01 || abs(capW - target) > 0.1 || abs(velW) > 0.5
-            || abs(bL) > 0.01 || abs(bR) > 0.01 || abs(rec) > 0.01
-            || abs(vBL) > 0.5 || abs(vBR) > 0.5 || abs(vRec) > 0.5
-            || leftRipple > 0.01 || rightRipple > 0.01 || centerImpact > 0.01
+        return boot != .none || isLoading || emerge > 0.02 || abs(velEmerge) > 0.05 || activeBlend > 0.01
     }
 
-    private func spr(_ vel: CGFloat, _ val: CGFloat, _ k: CGFloat, _ damp: CGFloat, _ dt: CGFloat) -> CGFloat {
-        return (vel + (0 - val) * k * dt) * exp(-damp * dt)
+    private func easeOutCubic(_ t: CGFloat) -> CGFloat { 1 - pow(1 - t, 3) }
+    private func easeInOutCubic(_ t: CGFloat) -> CGFloat {
+        t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
     }
 
     private func step(_ dt: CGFloat) {
-        let targetW = isLoading ? activeW : idleW
-        velW = (velW + (targetW - capW) * 220 * dt) * exp(-22 * dt)
-        capW += velW * dt
+        let vw = bounds.width, vh = bounds.height
+        let dockY = safeAreaInsets.top + dockGap + activeH / 2
+        let centerLeftX = vw / 2 - centerW / 2
+        let flushLeftX = vw - activeW
+        let midY = vh / 2
 
-        vBL = spr(vBL, bL, 390, 14, dt); bL += vBL * dt
-        vBR = spr(vBR, bR, 390, 14, dt); bR += vBR * dt
-        vRec = spr(vRec, rec, 320, 18, dt); rec += vRec * dt
+        if !placed { capLeftX = vw + 20; capCy = dockY; placed = true }
 
-        leftRipple = max(0, leftRipple - dt * 4.5)
-        rightRipple = max(0, rightRipple - dt * 4.5)
-        centerImpact = max(0, centerImpact - dt * 5.2)
+        if boot != .none {
+            bootTimer += dt
+            spinClock += dt
+            emerge = 1; velEmerge = 0
+            visAlpha = 1
 
-        blend += ((isLoading ? 1 : 0) - blend) * min(1, dt * 11)
-        if isLoading || blend > 0.05 { clock += dt }
-
-        if isLoading || blend > 0.15 {
-            let p = clock.truncatingRemainder(dividingBy: period) / period
-            phase = p
-            if lastPhase < 0.23 && p >= 0.23 { vBR = 122; vRec = 48; rightRipple = 1 }
-            if lastPhase < 0.50 && p >= 0.50 { centerImpact = 1 }
-            if lastPhase < 0.73 && p >= 0.73 { vBL = 122; vRec = -48; leftRipple = 1 }
-            if p < lastPhase { centerImpact = 1 }
-            lastPhase = p
+            switch boot {
+            case .center:
+                capLeftX = centerLeftX; capCy = midY; capW = centerW; capH = activeH; flush = 0
+                if flyRequested && bootTimer >= 0.95 { boot = .toRight; bootTimer = 0 }
+            case .toRight:
+                let u = min(1, bootTimer / 0.42), e = easeOutCubic(u)
+                capLeftX = centerLeftX + (flushLeftX - centerLeftX) * e
+                capCy = midY
+                capW = centerW + (activeW - centerW) * e
+                capH = activeH
+                flush = max(0, (e - 0.45) / 0.55)
+                if u >= 1 { boot = .snap; bootTimer = 0 }
+            case .snap:
+                capLeftX = flushLeftX; capCy = midY; capW = activeW; capH = activeH; flush = 1
+                if bootTimer >= 0.11 { boot = .toTop; bootTimer = 0 }
+            case .toTop:
+                let u = min(1, bootTimer / 0.46), e = easeInOutCubic(u)
+                capLeftX = flushLeftX
+                capCy = midY + (dockY - midY) * e
+                capW = activeW; capH = activeH; flush = 1
+                if u >= 1 { boot = .hold; bootTimer = 0 }
+            case .hold:
+                capLeftX = flushLeftX; capCy = dockY; capW = activeW; capH = activeH; flush = 1
+                if bootTimer >= 0.35 {
+                    boot = .none
+                    flyRequested = false
+                    isLoading = wantLoading
+                    if isLoading { loadStart = Date().timeIntervalSince1970 }
+                }
+            case .none:
+                break
+            }
+            activeBlend += (1 - activeBlend) * min(1, dt * 18)
+            return
         }
+
+        let target: CGFloat = isLoading ? 1 : 0
+        let stiff: CGFloat = target == 1 ? 195 : 175
+        let damp: CGFloat = target == 1 ? 19 : 22
+        velEmerge = (velEmerge + (target - emerge) * stiff * dt) * exp(-damp * dt)
+        emerge += velEmerge * dt
+
+        if isLoading || emerge > 0.08 { spinClock += dt }
+
+        let ce = max(0, min(1.12, emerge))
+        let tW = idleW + (activeW - idleW) * ce
+        let tH = idleH + (activeH - idleH) * ce
+        let hiddenLeftX = vw + 20
+        let tLeft = hiddenLeftX + (flushLeftX - hiddenLeftX) * emerge
+
+        capW += (tW - capW) * min(1, dt * 22)
+        capH += (tH - capH) * min(1, dt * 22)
+        capLeftX += (tLeft - capLeftX) * min(1, dt * 26)
+        capCy += (dockY - capCy) * min(1, dt * 22)
+        flush = 1
+
+        visAlpha = max(0, min(1, (emerge - 0.08) / 0.28))
+        let tb: CGFloat = emerge < 0.22 ? 0 : min(1, (emerge - 0.22) / 0.45)
+        activeBlend += (tb - activeBlend) * min(1, dt * 16)
     }
 
     // MARK: - Drawing
 
-    public override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let cy = bounds.midY
-        let tb = bL + bR
-        let w = capW - tb * 0.08
-        let h = capH - tb * 0.24
-        let cx = bounds.midX + rec
-        let x = cx - w / 2, y = cy - h / 2
-
-        ctx.saveGState()
-        let path = capsulePath(x: x, y: y, w: w, h: h, bl: bL, br: bR)
-        fillColor.setFill(); path.fill()
-        strokeColor.setStroke(); path.lineWidth = 1; path.stroke()
-        path.addClip()
-        drawBumper(ctx, x: x, w: w, cx: cx, cy: cy)
-        ctx.restoreGState()
-    }
-
-    private func capsulePath(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, bl: CGFloat, br: CGFloat) -> UIBezierPath {
-        let cy = y + h / 2, r = h / 2, k: CGFloat = 0.55228
-        let leftX = x - bl, rightX = x + w + br
+    private func morphCapsule(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, fl: CGFloat) -> UIBezierPath {
+        let rL = min(w, h) / 2
+        let rR = rL * (1 - fl)
+        let rightX = fl > 0.05 ? max(x + w, x + w + fl * 4) : x + w
         let p = UIBezierPath()
-        p.move(to: CGPoint(x: x + r, y: y))
-        p.addLine(to: CGPoint(x: x + w - r, y: y))
-        p.addCurve(to: CGPoint(x: rightX, y: cy),
-                   controlPoint1: CGPoint(x: x + w - r + r * k, y: y), controlPoint2: CGPoint(x: rightX, y: cy - r * k))
-        p.addCurve(to: CGPoint(x: x + w - r, y: y + h),
-                   controlPoint1: CGPoint(x: rightX, y: cy + r * k), controlPoint2: CGPoint(x: x + w - r + r * k, y: y + h))
-        p.addLine(to: CGPoint(x: x + r, y: y + h))
-        p.addCurve(to: CGPoint(x: leftX, y: cy),
-                   controlPoint1: CGPoint(x: x + r - r * k, y: y + h), controlPoint2: CGPoint(x: leftX, y: cy + r * k))
-        p.addCurve(to: CGPoint(x: x + r, y: y),
-                   controlPoint1: CGPoint(x: leftX, y: cy - r * k), controlPoint2: CGPoint(x: x + r - r * k, y: y))
+        p.move(to: CGPoint(x: x + rL, y: y))
+        if rR < 0.5 {
+            p.addLine(to: CGPoint(x: rightX, y: y))
+            p.addLine(to: CGPoint(x: rightX, y: y + h))
+        } else {
+            p.addLine(to: CGPoint(x: rightX - rR, y: y))
+            p.addArc(withCenter: CGPoint(x: rightX - rR, y: y + rR), radius: rR,
+                     startAngle: -.pi / 2, endAngle: 0, clockwise: true)
+            p.addLine(to: CGPoint(x: rightX, y: y + h - rR))
+            p.addArc(withCenter: CGPoint(x: rightX - rR, y: y + h - rR), radius: rR,
+                     startAngle: 0, endAngle: .pi / 2, clockwise: true)
+        }
+        p.addLine(to: CGPoint(x: x + rL, y: y + h))
+        p.addArc(withCenter: CGPoint(x: x + rL, y: y + h - rL), radius: rL,
+                 startAngle: .pi / 2, endAngle: .pi, clockwise: true)
+        p.addArc(withCenter: CGPoint(x: x + rL, y: y + rL), radius: rL,
+                 startAngle: .pi, endAngle: .pi * 1.5, clockwise: true)
         p.close()
         return p
     }
 
-    private func drawBumper(_ ctx: CGContext, x: CGFloat, w: CGFloat, cx: CGFloat, cy: CGFloat) {
-        let p = phase
-        let rActive: CGFloat = 5.1, rIdle: CGFloat = 3.1
-        let maxDist = (w / 2) - rActive - 6.5
-
-        // idle wordmark
-        let ta = max(0, 1 - blend * 2.4)
-        if ta > 0.01 {
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: UIColor.white.withAlphaComponent(0.92 * ta)
-            ]
-            let str = "Flare" as NSString
-            let size = str.size(withAttributes: attrs)
-            str.draw(at: CGPoint(x: x + 29 + blend * 8, y: cy - size.height / 2), withAttributes: attrs)
-        }
-
-        var lx = cx - rActive - 0.5, rx = cx + rActive + 0.5
-        var sxL: CGFloat = 1, syL: CGFloat = 1, sxR: CGFloat = 1, syR: CGFloat = 1
-
-        if p < 0.5 {
-            if p < 0.23 {
-                let u = p / 0.23, t = pow(u, 0.72)
-                rx = (cx + rActive + 0.5) + t * (maxDist - rActive)
-                sxR = 1 + 0.18 * (1 - u); syR = 1 / sqrt(sxR)
-            } else if p < 0.29 {
-                let u = (p - 0.23) / 0.06, sq = sin(u * .pi)
-                rx = cx + maxDist + sq * 1.4; sxR = 1 - 0.38 * sq; syR = 1 + 0.34 * sq
-            } else {
-                let u = (p - 0.29) / 0.21, t = 1 - pow(u, 1.55)
-                rx = (cx + rActive + 0.5) + t * (maxDist - rActive)
-                sxR = 1 + 0.16 * u; syR = 1 / sqrt(sxR)
-            }
-            if p < 0.10 { lx -= sin((p / 0.10) * .pi) * 1.6 }
-        } else {
-            if p < 0.73 {
-                let u = (p - 0.50) / 0.23, t = pow(u, 0.72)
-                lx = (cx - rActive - 0.5) - t * (maxDist - rActive)
-                sxL = 1 + 0.18 * (1 - u); syL = 1 / sqrt(sxL)
-            } else if p < 0.79 {
-                let u = (p - 0.73) / 0.06, sq = sin(u * .pi)
-                lx = cx - maxDist - sq * 1.4; sxL = 1 - 0.38 * sq; syL = 1 + 0.34 * sq
-            } else {
-                let u = (p - 0.79) / 0.21, t = 1 - pow(u, 1.55)
-                lx = (cx - rActive - 0.5) - t * (maxDist - rActive)
-                sxL = 1 + 0.16 * u; syL = 1 / sqrt(sxL)
-            }
-            if p < 0.60 { rx += sin(((p - 0.50) / 0.10) * .pi) * 1.6 }
-        }
-
-        let idleDotX = x + 18
-        let emberX = idleDotX + (lx - idleDotX) * blend
-        let emberR = rIdle * (1 - blend) + rActive * blend
-        let emberSx = 1 + (sxL - 1) * blend, emberSy = 1 + (syL - 1) * blend
-
-        // ripples
-        if blend > 0.1 {
-            if centerImpact > 0.02 {
-                let prog = 1 - centerImpact
-                let rp = UIBezierPath(arcCenter: CGPoint(x: cx, y: cy), radius: 3 + prog * 9, startAngle: 0, endAngle: .pi * 2, clockwise: true)
-                inkColor.withAlphaComponent(centerImpact * blend * 0.28).setStroke(); rp.lineWidth = 1.1; rp.stroke()
-            }
-            if leftRipple > 0.02 {
-                let prog = 1 - leftRipple
-                let rp = UIBezierPath(arcCenter: CGPoint(x: x + 4, y: cy), radius: 5 + prog * 10, startAngle: -0.9, endAngle: 0.9, clockwise: true)
-                emberColor.withAlphaComponent(leftRipple * blend * 0.42).setStroke(); rp.lineWidth = 1.2; rp.stroke()
-            }
-            if rightRipple > 0.02 {
-                let prog = 1 - rightRipple
-                let rp = UIBezierPath(arcCenter: CGPoint(x: x + w - 4, y: cy), radius: 5 + prog * 10, startAngle: .pi - 0.9, endAngle: .pi + 0.9, clockwise: true)
-                inkColor.withAlphaComponent(rightRipple * blend * 0.34).setStroke(); rp.lineWidth = 1.2; rp.stroke()
-            }
-        }
-
-        if blend > 0.03 {
-            drawMarble(ctx, x: rx, y: cy, r: rActive * min(1, blend * 1.15), sx: sxR, sy: syR, color: inkColor, alpha: blend)
-        }
-        drawMarble(ctx, x: emberX, y: cy, r: emberR, sx: emberSx, sy: emberSy, color: emberColor, alpha: 1)
+    private func neon(_ a: CGFloat) -> UIColor {
+        UIColor(red: neonRGB.0, green: neonRGB.1, blue: neonRGB.2, alpha: max(0, min(1, a)))
     }
 
-    private func drawMarble(_ ctx: CGContext, x: CGFloat, y: CGFloat, r: CGFloat, sx: CGFloat, sy: CGFloat, color: UIColor, alpha: CGFloat) {
-        guard r > 0.2, alpha > 0.01 else { return }
+    public override func draw(_ rect: CGRect) {
+        guard visAlpha > 0.004, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let x = capLeftX, y = capCy - capH / 2
+
         ctx.saveGState()
-        ctx.setAlpha(alpha)
-        UIColor(white: 0, alpha: 0.35).setFill()
-        ctx.fillEllipse(in: CGRect(x: x - r * sx * 0.72, y: y + r + 2.2 - 1.3, width: r * sx * 1.44, height: 2.6))
-        ctx.translateBy(x: x, y: y)
-        ctx.scaleBy(x: sx, y: sy)
-        color.setFill()
-        ctx.fillEllipse(in: CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
-        UIColor(white: 1, alpha: 0.34).setFill()
-        let sr = r * 0.28
-        ctx.fillEllipse(in: CGRect(x: -r * 0.28 - sr, y: -r * 0.3 - sr, width: sr * 2, height: sr * 2))
+        ctx.setAlpha(visAlpha)
+
+        let path = morphCapsule(x: x, y: y, w: capW, h: capH, fl: flush)
+        fillColor.setFill(); path.fill()
+
+        strokeColor.setStroke()
+        if flush > 0.95 {
+            let r = capH / 2
+            let rightEdge = max(bounds.width + 4, x + capW)
+            let open = UIBezierPath()
+            open.move(to: CGPoint(x: rightEdge, y: y))
+            open.addLine(to: CGPoint(x: x + r, y: y))
+            open.addArc(withCenter: CGPoint(x: x + r, y: y + r), radius: r,
+                        startAngle: -.pi / 2, endAngle: .pi / 2, clockwise: false)
+            open.addLine(to: CGPoint(x: rightEdge, y: y + capH))
+            open.lineWidth = 1
+            open.stroke()
+        } else {
+            path.lineWidth = 1
+            path.stroke()
+        }
+
+        if activeBlend > 0.01 {
+            ctx.saveGState()
+            path.addClip()
+            let centerOrbX = x + capW / 2
+            let flushOrbX = x + min(capW * 0.44, capH * 0.56)
+            let orbX = centerOrbX + (flushOrbX - centerOrbX) * flush
+            drawNeonSpinner(ctx, cx: orbX, cy: capCy)
+            ctx.restoreGState()
+        }
         ctx.restoreGState()
+    }
+
+    private func drawNeonSpinner(_ ctx: CGContext, cx: CGFloat, cy: CGFloat) {
+        let pulse = 0.5 + 0.5 * sin(CGFloat(CACurrentMediaTime()) * 4.2)
+        let a = activeBlend
+        let c = CGPoint(x: cx, y: cy)
+
+        let colors = [neon((0.34 + 0.10 * pulse) * a).cgColor, neon(0.11 * a).cgColor, neon(0).cgColor] as CFArray
+        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.55, 1]) {
+            ctx.drawRadialGradient(g, startCenter: c, startRadius: 1, endCenter: c, endRadius: 13.5, options: [])
+        }
+
+        let spinR: CGFloat = 8.6
+        let ring = UIBezierPath(arcCenter: c, radius: spinR, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+        neon(0.16 * a).setStroke(); ring.lineWidth = 1.8; ring.stroke()
+
+        let start = spinClock * 5.2
+        let arc = UIBezierPath(arcCenter: c, radius: spinR, startAngle: start, endAngle: start + .pi * 0.92, clockwise: true)
+        arc.lineCapStyle = .round
+        neon(0.95 * a).setStroke(); arc.lineWidth = 1.9; arc.stroke()
+
+        let orbR = 3.6 + pulse * 0.35
+        neon(a).setFill()
+        UIBezierPath(arcCenter: c, radius: orbR, startAngle: 0, endAngle: .pi * 2, clockwise: true).fill()
+        UIColor(white: 1, alpha: 0.72 * a).setFill()
+        UIBezierPath(arcCenter: c, radius: orbR * 0.42, startAngle: 0, endAngle: .pi * 2, clockwise: true).fill()
     }
 }

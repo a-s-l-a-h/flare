@@ -29,10 +29,8 @@
 
     <dev.flareframework.client.island.AmbientIslandView
         android:id="@+id/ambient_island"
-        android:layout_width="156dp"
-        android:layout_height="40dp"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="4dp"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
         android:elevation="12dp" />
 
 </FrameLayout>

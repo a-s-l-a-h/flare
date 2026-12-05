@@ -1,57 +1,72 @@
 package dev.flareframework.client.island;
 
-import android.animation.Animator;
-import android.animation.AnimatorListenerAdapter;
-import android.animation.ObjectAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.AttributeSet;
 import android.view.Choreographer;
 import android.view.View;
-import android.view.animation.DecelerateInterpolator;
+
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 /**
- * Two-marble "rubber bumper" island. Same public API as the previous island:
- * setupInitialHeroState(), flyToTop(), setLoading(boolean).
- * All physics are in dp (canvas is scaled by density).
+ * Top-right flush neon spinner island. Full-screen, non-interactive layer.
+ *
+ * Idle: hidden. Loading: slides out flush from the right edge below the status bar and spins.
+ * Boot: centered pill -> right edge -> up to the dock position -> tucks away.
+ *
+ * Public API (unchanged): setupInitialHeroState(), flyToTop(), setLoading(boolean).
+ * All geometry is in dp (canvas is scaled by density).
  */
 public class AmbientIslandView extends View {
 
-    private static final float IDLE_W = 90f, ACTIVE_W = 156f, CAP_H = 34f;
-    private static final float PERIOD = 1.06f;
+    private static final float ACTIVE_W = 46f, ACTIVE_H = 34f, CENTER_W = 44f;
+    private static final float IDLE_W = 24f, IDLE_H = 26f;
+    private static final float DOCK_GAP_DP = 8f;      // gap below the status bar
     private static final long MIN_DISPLAY_MS = 600L;
 
-    private static final int FILL = 0xF2181820;
-    private static final int STROKE = 0x30FFFFFF;
-    private static final int INK = 0xFFF2F2F6;
-    private static final int EMBER = 0xFFEB8250;
+    private static final int FILL = 0xF516161D;
+    private static final int STROKE = 0x24FFFFFF;
+    private static final int NEON_R = 0, NEON_G = 225, NEON_B = 255; // cyan
+
+    private static final int BOOT_NONE = 0, BOOT_CENTER = 1, BOOT_TO_RIGHT = 2,
+            BOOT_SNAP = 3, BOOT_TO_TOP = 4, BOOT_HOLD = 5;
 
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint marblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint orbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private final RectF oval = new RectF();
 
-    private boolean isLoading = false;
-    private boolean isHeroCentered = false;
-    private long loadStartTime = 0L;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private Runnable pendingExitRunnable = null;
-    private ObjectAnimator flyAnimator = null;
+    private Runnable pendingExit = null;
 
-    // physics (dp)
-    private float capW = IDLE_W, velW = 0;
-    private float bL = 0, vBL = 0, bR = 0, vBR = 0, rec = 0, vRec = 0;
-    private float leftRipple = 0, rightRipple = 0, centerImpact = 0;
-    private float blend = 0, clock = 0, lastPhase = 0, phase = 0;
+    // logical state
+    private boolean isLoading = false;     // loading outside of boot
+    private boolean wantLoading = false;   // loading requested while booting
+    private boolean heroCentered = false;
+    private boolean flyRequested = false;
+    private long loadStartTime = 0L;
+    private int boot = BOOT_NONE;
+    private float bootTimer = 0f;
 
+    // animated state (dp)
+    private boolean placed = false;
+    private float emerge = 0f, velEmerge = 0f;
+    private float capLeftX = 0f, capCy = 0f, capW = IDLE_W, capH = IDLE_H;
+    private float flush = 1f, spinClock = 0f, activeBlend = 0f, visAlpha = 0f;
+
+    private float density = 1f;
     private boolean frameScheduled = false;
     private long lastNanos = 0;
 
@@ -66,94 +81,76 @@ public class AmbientIslandView extends View {
         }
     };
 
-    public AmbientIslandView(Context context) { this(context, null); }
-    public AmbientIslandView(Context context, AttributeSet attrs) { this(context, attrs, 0); }
-    public AmbientIslandView(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
+    public AmbientIslandView(Context c) { this(c, null); }
+    public AmbientIslandView(Context c, AttributeSet a) { this(c, a, 0); }
+    public AmbientIslandView(Context c, AttributeSet a, int s) {
+        super(c, a, s);
         setClickable(false);
         setFocusable(false);
-
+        density = getResources().getDisplayMetrics().density;
         fillPaint.setStyle(Paint.Style.FILL);
-        fillPaint.setColor(FILL);
         strokePaint.setStyle(Paint.Style.STROKE);
         strokePaint.setStrokeWidth(1f);
-        strokePaint.setColor(STROKE);
-        marblePaint.setStyle(Paint.Style.FILL);
-        ripplePaint.setStyle(Paint.Style.STROKE);
-        ripplePaint.setStrokeWidth(1.2f);
-        textPaint.setTextSize(12f);
-        textPaint.setFakeBoldText(false);
+        ringPaint.setStyle(Paint.Style.STROKE);
+        ringPaint.setStrokeCap(Paint.Cap.ROUND);
+        glowPaint.setStyle(Paint.Style.FILL);
+        orbPaint.setStyle(Paint.Style.FILL);
     }
 
-    // ───────────────────────── public API (unchanged) ─────────────────────────
+    // ───────────────────────── public API ─────────────────────────
 
+    /** Boot: neon pill centered on screen until flyToTop() is called. */
     public void setupInitialHeroState() {
-        isHeroCentered = true;
-        post(() -> {
-            int parentHeight = ((View) getParent()).getHeight();
-            if (parentHeight == 0) parentHeight = getResources().getDisplayMetrics().heightPixels;
-            float targetCenterY = (parentHeight / 2f) - (getHeight() / 2f) - dp(6);
-            setTranslationY(targetCenterY);
-            setScaleX(1.15f);
-            setScaleY(1.15f);
-            setLoading(true);
-        });
-    }
-
-    public void flyToTop() {
-        if (!isHeroCentered) return;
-        isHeroCentered = false;
-
-        if (flyAnimator != null && flyAnimator.isRunning()) flyAnimator.cancel();
-
-        animate().scaleX(1.0f).scaleY(1.0f).setDuration(480).setInterpolator(new DecelerateInterpolator()).start();
-
-        flyAnimator = ObjectAnimator.ofFloat(this, "translationY", getTranslationY(), 0f);
-        flyAnimator.setDuration(520);
-        flyAnimator.setInterpolator(new DecelerateInterpolator(1.8f));
-        flyAnimator.addListener(new AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(Animator animation) {
-                setTranslationY(0f);
-                stopLoadingGracefully();
-            }
-        });
-        flyAnimator.start();
-    }
-
-    public void setLoading(boolean loading) {
-        if (this.isLoading == loading) return;
-
-        if (pendingExitRunnable != null) {
-            handler.removeCallbacks(pendingExitRunnable);
-            pendingExitRunnable = null;
-        }
-
-        if (loading) {
-            this.isLoading = true;
-            this.loadStartTime = System.currentTimeMillis();
-            clock = 0;
-            lastPhase = 0;
-            scheduleFrame();
-        } else {
-            if (isHeroCentered) return; // stay centered until flyToTop()
-            long elapsed = System.currentTimeMillis() - loadStartTime;
-            if (elapsed < MIN_DISPLAY_MS) {
-                pendingExitRunnable = this::stopLoadingGracefully;
-                handler.postDelayed(pendingExitRunnable, MIN_DISPLAY_MS - elapsed);
-            } else {
-                stopLoadingGracefully();
-            }
-        }
-    }
-
-    private void stopLoadingGracefully() {
+        handler.removeCallbacksAndMessages(null);
+        pendingExit = null;
+        heroCentered = true;
+        flyRequested = false;
+        boot = BOOT_CENTER;
+        bootTimer = 0f;
+        wantLoading = false;
         isLoading = false;
+        emerge = 1f; velEmerge = 0f;
+        spinClock = 0f;
+        flush = 0f;
+        placed = true;
+        capW = CENTER_W; capH = ACTIVE_H;
+        capLeftX = vw() / 2f - CENTER_W / 2f;
+        capCy = vh() / 2f;
         scheduleFrame();
     }
 
-    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    /** Content is ready: right edge -> flush -> up to the dock -> tuck away. */
+    public void flyToTop() {
+        if (!heroCentered) return;
+        heroCentered = false;
+        flyRequested = true;
+        scheduleFrame();
+    }
 
-    // ───────────────────────────── frame loop ─────────────────────────────
+    public void setLoading(boolean loading) {
+        if (boot != BOOT_NONE) { wantLoading = loading; return; }
+        if (this.isLoading == loading) return;
+
+        if (pendingExit != null) { handler.removeCallbacks(pendingExit); pendingExit = null; }
+
+        if (loading) {
+            isLoading = true;
+            loadStartTime = System.currentTimeMillis();
+            spinClock = 0f;
+            scheduleFrame();
+        } else {
+            long elapsed = System.currentTimeMillis() - loadStartTime;
+            if (elapsed < MIN_DISPLAY_MS) {
+                pendingExit = () -> { isLoading = false; pendingExit = null; scheduleFrame(); };
+                handler.postDelayed(pendingExit, MIN_DISPLAY_MS - elapsed);
+            } else {
+                isLoading = false;
+                scheduleFrame();
+            }
+        }
+    }
+
+    // ───────────────────────── frame loop ─────────────────────────
 
     private void scheduleFrame() {
         if (frameScheduled || !isAttachedToWindow()) return;
@@ -175,42 +172,110 @@ public class AmbientIslandView extends View {
     }
 
     private boolean isBusy() {
-        float target = isLoading ? ACTIVE_W : IDLE_W;
-        return isLoading || blend > 0.01f || Math.abs(capW - target) > 0.1f || Math.abs(velW) > 0.5f
-                || Math.abs(bL) > 0.01f || Math.abs(bR) > 0.01f || Math.abs(rec) > 0.01f
-                || Math.abs(vBL) > 0.5f || Math.abs(vBR) > 0.5f || Math.abs(vRec) > 0.5f
-                || leftRipple > 0.01f || rightRipple > 0.01f || centerImpact > 0.01f;
+        return boot != BOOT_NONE || isLoading || emerge > 0.02f || Math.abs(velEmerge) > 0.05f
+                || activeBlend > 0.01f;
     }
 
-    private static float spr(float vel, float val, float k, float damp, float dt) {
-        return (vel + (0f - val) * k * dt) * (float) Math.exp(-damp * dt);
+    private float vw() { return getWidth() / density; }
+    private float vh() { return getHeight() / density; }
+
+    private float statusTopDp() {
+        WindowInsetsCompat in = ViewCompat.getRootWindowInsets(this);
+        float px = in != null
+                ? in.getInsets(WindowInsetsCompat.Type.systemBars()).top
+                : 24f * density;
+        return px / density;
+    }
+
+    private static float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
+    private static float easeOutCubic(float t) { return 1f - (float) Math.pow(1f - t, 3); }
+    private static float easeInOutCubic(float t) {
+        return t < 0.5f ? 4f * t * t * t : 1f - (float) Math.pow(-2f * t + 2f, 3) / 2f;
     }
 
     private void step(float dt) {
-        float targetW = isLoading ? ACTIVE_W : IDLE_W;
-        velW = (velW + (targetW - capW) * 220f * dt) * (float) Math.exp(-22f * dt);
-        capW += velW * dt;
+        float vw = vw(), vh = vh();
+        float dockY = statusTopDp() + DOCK_GAP_DP + ACTIVE_H / 2f;
+        float centerLeftX = vw / 2f - CENTER_W / 2f;
+        float flushLeftX = vw - ACTIVE_W;
+        float midY = vh / 2f;
 
-        vBL = spr(vBL, bL, 390f, 14f, dt); bL += vBL * dt;
-        vBR = spr(vBR, bR, 390f, 14f, dt); bR += vBR * dt;
-        vRec = spr(vRec, rec, 320f, 18f, dt); rec += vRec * dt;
+        if (!placed) { capLeftX = vw + 20f; capCy = dockY; placed = true; }
 
-        leftRipple = Math.max(0f, leftRipple - dt * 4.5f);
-        rightRipple = Math.max(0f, rightRipple - dt * 4.5f);
-        centerImpact = Math.max(0f, centerImpact - dt * 5.2f);
+        if (boot != BOOT_NONE) {
+            bootTimer += dt;
+            spinClock += dt;
+            emerge = 1f; velEmerge = 0f;
+            visAlpha = 1f;
 
-        blend += ((isLoading ? 1f : 0f) - blend) * Math.min(1f, dt * 11f);
-        if (isLoading || blend > 0.05f) clock += dt;
-
-        if (isLoading || blend > 0.15f) {
-            float p = (clock % PERIOD) / PERIOD;
-            phase = p;
-            if (lastPhase < 0.23f && p >= 0.23f) { vBR = 122f; vRec = 48f; rightRipple = 1f; }
-            if (lastPhase < 0.50f && p >= 0.50f) { centerImpact = 1f; }
-            if (lastPhase < 0.73f && p >= 0.73f) { vBL = 122f; vRec = -48f; leftRipple = 1f; }
-            if (p < lastPhase) { centerImpact = 1f; }
-            lastPhase = p;
+            switch (boot) {
+                case BOOT_CENTER:
+                    capLeftX = centerLeftX; capCy = midY; capW = CENTER_W; capH = ACTIVE_H; flush = 0f;
+                    if (flyRequested && bootTimer >= 0.95f) { boot = BOOT_TO_RIGHT; bootTimer = 0f; }
+                    break;
+                case BOOT_TO_RIGHT: {
+                    float u = Math.min(1f, bootTimer / 0.42f);
+                    float e = easeOutCubic(u);
+                    capLeftX = centerLeftX + (flushLeftX - centerLeftX) * e;
+                    capCy = midY;
+                    capW = CENTER_W + (ACTIVE_W - CENTER_W) * e;
+                    capH = ACTIVE_H;
+                    flush = Math.max(0f, (e - 0.45f) / 0.55f);
+                    if (u >= 1f) { boot = BOOT_SNAP; bootTimer = 0f; }
+                    break;
+                }
+                case BOOT_SNAP:
+                    capLeftX = flushLeftX; capCy = midY; capW = ACTIVE_W; capH = ACTIVE_H; flush = 1f;
+                    if (bootTimer >= 0.11f) { boot = BOOT_TO_TOP; bootTimer = 0f; }
+                    break;
+                case BOOT_TO_TOP: {
+                    float u = Math.min(1f, bootTimer / 0.46f);
+                    float e = easeInOutCubic(u);
+                    capLeftX = flushLeftX;
+                    capCy = midY + (dockY - midY) * e;
+                    capW = ACTIVE_W; capH = ACTIVE_H; flush = 1f;
+                    if (u >= 1f) { boot = BOOT_HOLD; bootTimer = 0f; }
+                    break;
+                }
+                case BOOT_HOLD:
+                    capLeftX = flushLeftX; capCy = dockY; capW = ACTIVE_W; capH = ACTIVE_H; flush = 1f;
+                    if (bootTimer >= 0.35f) {
+                        boot = BOOT_NONE;
+                        flyRequested = false;
+                        isLoading = wantLoading;       // retract unless something is still loading
+                        if (isLoading) loadStartTime = System.currentTimeMillis();
+                    }
+                    break;
+                default: break;
+            }
+            activeBlend += (1f - activeBlend) * Math.min(1f, dt * 18f);
+            return;
         }
+
+        // Normal: emerge / retract at the top-right dock
+        float target = isLoading ? 1f : 0f;
+        float stiff = target == 1f ? 195f : 175f;
+        float damp = target == 1f ? 19f : 22f;
+        velEmerge = (velEmerge + (target - emerge) * stiff * dt) * (float) Math.exp(-damp * dt);
+        emerge += velEmerge * dt;
+
+        if (isLoading || emerge > 0.08f) spinClock += dt;
+
+        float ce = clamp(emerge, 0f, 1.12f);
+        float tW = IDLE_W + (ACTIVE_W - IDLE_W) * ce;
+        float tH = IDLE_H + (ACTIVE_H - IDLE_H) * ce;
+        float hiddenLeftX = vw + 20f;                    // far enough that nothing shows when hidden
+        float tLeft = hiddenLeftX + (flushLeftX - hiddenLeftX) * emerge;
+
+        capW += (tW - capW) * Math.min(1f, dt * 22f);
+        capH += (tH - capH) * Math.min(1f, dt * 22f);
+        capLeftX += (tLeft - capLeftX) * Math.min(1f, dt * 26f);
+        capCy += (dockY - capCy) * Math.min(1f, dt * 22f);
+        flush = 1f;
+
+        visAlpha = clamp((emerge - 0.08f) / 0.28f, 0f, 1f);
+        float tb = emerge < 0.22f ? 0f : Math.min(1f, (emerge - 0.22f) / 0.45f);
+        activeBlend += (tb - activeBlend) * Math.min(1f, dt * 16f);
     }
 
     // ───────────────────────────── drawing ─────────────────────────────
@@ -221,137 +286,103 @@ public class AmbientIslandView extends View {
         return (na << 24) | (color & 0x00FFFFFF);
     }
 
-    @Override protected void onDraw(Canvas canvas) {
-        float d = getResources().getDisplayMetrics().density;
-        canvas.save();
-        canvas.scale(d, d);
-
-        float vw = getWidth() / d, vh = getHeight() / d;
-        float cy = vh / 2f;
-        float tb = bL + bR;
-        float w = capW - tb * 0.08f;
-        float h = CAP_H - tb * 0.24f;
-        float cx = vw / 2f + rec;
-        float x = cx - w / 2f, y = cy - h / 2f;
-
-        capsulePath(x, y, w, h, bL, bR);
-        canvas.drawPath(path, fillPaint);
-        canvas.drawPath(path, strokePaint);
-
-        canvas.save();
-        canvas.clipPath(path);
-        drawBumper(canvas, x, w, cx, cy);
-        canvas.restore();
-
-        canvas.restore();
+    private static int neon(float a) {
+        return Color.argb(Math.max(0, Math.min(255, Math.round(255f * a))), NEON_R, NEON_G, NEON_B);
     }
 
-    private void capsulePath(float x, float y, float w, float h, float bl, float br) {
-        float cy = y + h / 2f, r = h / 2f, k = 0.55228f;
-        float leftX = x - bl, rightX = x + w + br;
-        path.reset();
-        path.moveTo(x + r, y);
-        path.lineTo(x + w - r, y);
-        path.cubicTo(x + w - r + r * k, y, rightX, cy - r * k, rightX, cy);
-        path.cubicTo(rightX, cy + r * k, x + w - r + r * k, y + h, x + w - r, y + h);
-        path.lineTo(x + r, y + h);
-        path.cubicTo(x + r - r * k, y + h, leftX, cy + r * k, leftX, cy);
-        path.cubicTo(leftX, cy - r * k, x + r - r * k, y, x + r, y);
-        path.close();
-    }
+    /** Capsule whose right side morphs from round (flush=0) to square/flush (flush=1). */
+    private void traceMorphCapsule(Path p, float x, float y, float w, float h, float fl) {
+        float rL = Math.min(w, h) / 2f;
+        float rR = rL * (1f - fl);
+        float rightX = fl > 0.05f ? Math.max(x + w, x + w + fl * 4f) : x + w;
 
-    private void drawBumper(Canvas c, float x, float w, float cx, float cy) {
-        float p = phase;
-        float rActive = 5.1f, rIdle = 3.1f;
-        float maxDist = (w / 2f) - rActive - 6.5f;
-
-        // idle wordmark
-        float ta = Math.max(0f, 1f - blend * 2.4f);
-        if (ta > 0.01f) {
-            textPaint.setColor(alpha(0xFFFFFFFF, ta * 0.92f));
-            Paint.FontMetrics fm = textPaint.getFontMetrics();
-            c.drawText("Flare", x + 29f + blend * 8f, cy - (fm.ascent + fm.descent) / 2f, textPaint);
-        }
-
-        float lx = cx - rActive - 0.5f, rx = cx + rActive + 0.5f;
-        float sxL = 1, syL = 1, sxR = 1, syR = 1;
-
-        if (p < 0.5f) {
-            if (p < 0.23f) {
-                float u = p / 0.23f, t = (float) Math.pow(u, 0.72);
-                rx = (cx + rActive + 0.5f) + t * (maxDist - rActive);
-                sxR = 1f + 0.18f * (1f - u); syR = 1f / (float) Math.sqrt(sxR);
-            } else if (p < 0.29f) {
-                float u = (p - 0.23f) / 0.06f, sq = (float) Math.sin(u * Math.PI);
-                rx = cx + maxDist + sq * 1.4f; sxR = 1f - 0.38f * sq; syR = 1f + 0.34f * sq;
-            } else {
-                float u = (p - 0.29f) / 0.21f, t = 1f - (float) Math.pow(u, 1.55);
-                rx = (cx + rActive + 0.5f) + t * (maxDist - rActive);
-                sxR = 1f + 0.16f * u; syR = 1f / (float) Math.sqrt(sxR);
-            }
-            if (p < 0.10f) lx -= (float) Math.sin((p / 0.10f) * Math.PI) * 1.6f;
+        p.reset();
+        p.moveTo(x + rL, y);
+        if (rR < 0.5f) {
+            p.lineTo(rightX, y);
+            p.lineTo(rightX, y + h);
         } else {
-            if (p < 0.73f) {
-                float u = (p - 0.50f) / 0.23f, t = (float) Math.pow(u, 0.72);
-                lx = (cx - rActive - 0.5f) - t * (maxDist - rActive);
-                sxL = 1f + 0.18f * (1f - u); syL = 1f / (float) Math.sqrt(sxL);
-            } else if (p < 0.79f) {
-                float u = (p - 0.73f) / 0.06f, sq = (float) Math.sin(u * Math.PI);
-                lx = cx - maxDist - sq * 1.4f; sxL = 1f - 0.38f * sq; syL = 1f + 0.34f * sq;
-            } else {
-                float u = (p - 0.79f) / 0.21f, t = 1f - (float) Math.pow(u, 1.55);
-                lx = (cx - rActive - 0.5f) - t * (maxDist - rActive);
-                sxL = 1f + 0.16f * u; syL = 1f / (float) Math.sqrt(sxL);
-            }
-            if (p < 0.60f) rx += (float) Math.sin(((p - 0.50f) / 0.10f) * Math.PI) * 1.6f;
+            p.lineTo(rightX - rR, y);
+            oval.set(rightX - 2 * rR, y, rightX, y + 2 * rR);
+            p.arcTo(oval, -90f, 90f);
+            p.lineTo(rightX, y + h - rR);
+            oval.set(rightX - 2 * rR, y + h - 2 * rR, rightX, y + h);
+            p.arcTo(oval, 0f, 90f);
         }
-
-        float idleDotX = x + 18f;
-        float emberX = idleDotX + (lx - idleDotX) * blend;
-        float emberR = rIdle * (1f - blend) + rActive * blend;
-        float emberSx = 1f + (sxL - 1f) * blend, emberSy = 1f + (syL - 1f) * blend;
-
-        // ripples
-        if (blend > 0.1f) {
-            if (centerImpact > 0.02f) {
-                float prog = 1f - centerImpact;
-                ripplePaint.setColor(alpha(INK, centerImpact * blend * 0.28f));
-                c.drawCircle(cx, cy, 3f + prog * 9f, ripplePaint);
-            }
-            if (leftRipple > 0.02f) {
-                float prog = 1f - leftRipple, rr = 5f + prog * 10f;
-                ripplePaint.setColor(alpha(EMBER, leftRipple * blend * 0.42f));
-                oval.set(x + 4f - rr, cy - rr, x + 4f + rr, cy + rr);
-                c.drawArc(oval, -51.6f, 103.2f, false, ripplePaint);
-            }
-            if (rightRipple > 0.02f) {
-                float prog = 1f - rightRipple, rr = 5f + prog * 10f;
-                ripplePaint.setColor(alpha(INK, rightRipple * blend * 0.34f));
-                oval.set(x + w - 4f - rr, cy - rr, x + w - 4f + rr, cy + rr);
-                c.drawArc(oval, 128.4f, 103.2f, false, ripplePaint);
-            }
-        }
-
-        if (blend > 0.03f) {
-            drawMarble(c, rx, cy, rActive * Math.min(1f, blend * 1.15f), sxR, syR, INK, blend);
-        }
-        drawMarble(c, emberX, cy, emberR, emberSx, emberSy, EMBER, 1f);
+        p.lineTo(x + rL, y + h);
+        oval.set(x, y + h - 2 * rL, x + 2 * rL, y + h);
+        p.arcTo(oval, 90f, 90f);
+        oval.set(x, y, x + 2 * rL, y + 2 * rL);
+        p.arcTo(oval, 180f, 90f);
+        p.close();
     }
 
-    private void drawMarble(Canvas c, float mx, float my, float r, float sx, float sy, int color, float a) {
-        if (r <= 0.2f || a <= 0.01f) return;
+    @Override protected void onDraw(Canvas canvas) {
+        if (visAlpha <= 0.004f) return;
+        float vw = vw();
 
-        marblePaint.setColor(alpha(0x59000000, a));
-        oval.set(mx - r * sx * 0.72f, my + r + 2.2f - 1.3f, mx + r * sx * 0.72f, my + r + 2.2f + 1.3f);
-        c.drawOval(oval, marblePaint);
+        canvas.save();
+        canvas.scale(density, density);
 
-        c.save();
-        c.translate(mx, my);
-        c.scale(sx, sy);
-        marblePaint.setColor(alpha(color, a));
-        c.drawCircle(0, 0, r, marblePaint);
-        marblePaint.setColor(alpha(0x57FFFFFF, a));
-        c.drawCircle(-r * 0.28f, -r * 0.3f, r * 0.28f, marblePaint);
-        c.restore();
+        float x = capLeftX, y = capCy - capH / 2f;
+
+        traceMorphCapsule(path, x, y, capW, capH, flush);
+        fillPaint.setColor(alpha(FILL, visAlpha));
+        canvas.drawPath(path, fillPaint);
+
+        strokePaint.setColor(alpha(STROKE, visAlpha));
+        if (flush > 0.95f) {
+            // open stroke on the right edge: no visible seam against the screen edge
+            float r = capH / 2f;
+            float rightEdge = Math.max(vw + 4f, x + capW);
+            Path open = new Path();
+            open.moveTo(rightEdge, y);
+            open.lineTo(x + r, y);
+            oval.set(x, y, x + capH, y + capH);
+            open.arcTo(oval, 270f, -180f);
+            open.lineTo(rightEdge, y + capH);
+            canvas.drawPath(open, strokePaint);
+        } else {
+            canvas.drawPath(path, strokePaint);
+        }
+
+        if (activeBlend > 0.01f) {
+            canvas.save();
+            canvas.clipPath(path);
+            float centerOrbX = x + capW / 2f;
+            float flushOrbX = x + Math.min(capW * 0.44f, capH * 0.56f);
+            float orbX = centerOrbX + (flushOrbX - centerOrbX) * flush;
+            drawNeonSpinner(canvas, orbX, capCy);
+            canvas.restore();
+        }
+
+        canvas.restore();
+    }
+
+    private void drawNeonSpinner(Canvas c, float cx, float cy) {
+        float pulse = 0.5f + 0.5f * (float) Math.sin(System.nanoTime() / 1e9 * 4.2);
+        float a = activeBlend;
+
+        glowPaint.setShader(new RadialGradient(cx, cy, 13.5f,
+                new int[]{neon((0.34f + 0.10f * pulse) * a), neon(0.11f * a), neon(0f)},
+                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, 13.5f, glowPaint);
+        glowPaint.setShader(null);
+
+        float spinR = 8.6f;
+        ringPaint.setStrokeWidth(1.8f);
+        ringPaint.setColor(neon(0.16f * a));
+        c.drawCircle(cx, cy, spinR, ringPaint);
+
+        oval.set(cx - spinR, cy - spinR, cx + spinR, cy + spinR);
+        ringPaint.setStrokeWidth(1.9f);
+        ringPaint.setColor(neon(0.95f * a));
+        c.drawArc(oval, (float) Math.toDegrees(spinClock * 5.2f), (float) Math.toDegrees(Math.PI * 0.92), false, ringPaint);
+
+        float orbR = 3.6f + pulse * 0.35f;
+        orbPaint.setColor(neon(a));
+        c.drawCircle(cx, cy, orbR, orbPaint);
+        orbPaint.setColor(Color.argb(Math.round(255f * 0.72f * a), 255, 255, 255));
+        c.drawCircle(cx, cy, orbR * 0.42f, orbPaint);
     }
 }

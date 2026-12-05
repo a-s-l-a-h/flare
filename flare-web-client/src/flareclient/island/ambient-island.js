@@ -1,50 +1,73 @@
 import "./ambient-island.css";
 
-// Two-marble "rubber bumper" island. Public API unchanged: setLoading(bool).
+// Top-right flush neon spinner island. Full-viewport, non-interactive canvas.
+// Idle: hidden. Loading: slides out flush from the right edge and spins.
+// Boot: centered pill -> right edge -> up to the dock -> tucks away.
+// API: setLoading(bool), setupInitialHeroState(), flyToTop().
+const ACTIVE_W = 46, ACTIVE_H = 34, CENTER_W = 44, IDLE_W = 24, IDLE_H = 26;
+const DOCK_GAP = 8;
 const MIN_DISPLAY_MS = 600;
-const IDLE_W = 90, ACTIVE_W = 156, CAP_H = 34, VIEW_W = 156, VIEW_H = 40;
-const PERIOD = 1.06;
-
-const INK = "#f2f2f6", EMBER = "#eb8250";
-const FILL = "rgba(24,24,30,0.95)", STROKE = "rgba(255,255,255,0.18)";
+const NEON = "0, 225, 255";
 
 let canvas = null, ctx = null;
-let isLoading = false, loadStartTime = 0, pendingExitTimeout = null;
+let viewW = 0, viewH = 0, safeTop = 0;
+
+let isLoading = false, wantLoading = false;
+let heroCentered = false, flyRequested = false;
+let loadStartTime = 0, pendingExitTimeout = null;
+let boot = "none", bootTimer = 0;           // none | center | to-right | snap | to-top | hold
+
+let placed = false;
+let emerge = 0, velEmerge = 0;
+let capLeftX = 0, capCy = 0, capW = IDLE_W, capH = IDLE_H;
+let flush = 1, spinClock = 0, activeBlend = 0, visAlpha = 0;
+
 let running = false, lastTime = 0;
 
-// physics state (all in CSS px)
-const S = {
-  capW: IDLE_W, velW: 0,
-  bL: 0, vBL: 0, bR: 0, vBR: 0, rec: 0, vRec: 0,
-  leftRipple: 0, rightRipple: 0, centerImpact: 0,
-  blend: 0, clock: 0, lastPhase: 0, phase: 0
-};
+function readSafeTop() {
+  try {
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:fixed;top:0;left:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none;";
+    document.body.appendChild(probe);
+    const v = parseFloat(getComputedStyle(probe).paddingTop) || 0;
+    probe.remove();
+    return v;
+  } catch (e) { return 0; }
+}
+
+function resize() {
+  if (!canvas) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  viewW = window.innerWidth;
+  viewH = window.innerHeight;
+  canvas.width = Math.round(viewW * dpr);
+  canvas.height = Math.round(viewH * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
 
 function init() {
+  if (canvas) return true;
   canvas = document.getElementById("flare-ambient-island");
-  if (!canvas || !canvas.getContext) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
-  canvas.width = Math.round(VIEW_W * dpr);
-  canvas.height = Math.round(VIEW_H * dpr);
+  if (!canvas || !canvas.getContext) { canvas = null; return false; }
   ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  draw();
+  safeTop = readSafeTop();
+  resize();
+  window.addEventListener("resize", resize);
+  return true;
 }
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
 else init();
 
-const spr = (vel, val, k, damp, dt) => (vel + (0 - val) * k * dt) * Math.exp(-damp * dt);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+const easeInOutCubic = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
 function isBusy() {
-  return isLoading || S.blend > 0.01 ||
-    Math.abs(S.capW - (isLoading ? ACTIVE_W : IDLE_W)) > 0.1 || Math.abs(S.velW) > 0.5 ||
-    Math.abs(S.bL) > 0.01 || Math.abs(S.bR) > 0.01 || Math.abs(S.rec) > 0.01 ||
-    Math.abs(S.vBL) > 0.5 || Math.abs(S.vBR) > 0.5 || Math.abs(S.vRec) > 0.5 ||
-    S.leftRipple > 0.01 || S.rightRipple > 0.01 || S.centerImpact > 0.01;
+  return boot !== "none" || isLoading || emerge > 0.02 || Math.abs(velEmerge) > 0.05 || activeBlend > 0.01;
 }
 
 function start() {
-  if (running || !ctx) return;
+  if (running || !init()) return;
   running = true;
   lastTime = 0;
   requestAnimationFrame(frame);
@@ -54,187 +77,219 @@ function frame(now) {
   const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 1 / 60;
   lastTime = now;
   step(dt);
-  draw();
+  draw(now / 1000);
   if (isBusy()) requestAnimationFrame(frame);
-  else { running = false; draw(); }
+  else { running = false; draw(now / 1000); }
 }
 
 function step(dt) {
-  const targetW = isLoading ? ACTIVE_W : IDLE_W;
-  S.velW = (S.velW + (targetW - S.capW) * 220 * dt) * Math.exp(-22 * dt);
-  S.capW += S.velW * dt;
+  const dockY = safeTop + DOCK_GAP + ACTIVE_H / 2;
+  const centerLeftX = viewW / 2 - CENTER_W / 2;
+  const flushLeftX = viewW - ACTIVE_W;
+  const midY = viewH / 2;
 
-  S.vBL = spr(S.vBL, S.bL, 390, 14, dt); S.bL += S.vBL * dt;
-  S.vBR = spr(S.vBR, S.bR, 390, 14, dt); S.bR += S.vBR * dt;
-  S.vRec = spr(S.vRec, S.rec, 320, 18, dt); S.rec += S.vRec * dt;
+  if (!placed) { capLeftX = viewW + 20; capCy = dockY; placed = true; }
 
-  S.leftRipple = Math.max(0, S.leftRipple - dt * 4.5);
-  S.rightRipple = Math.max(0, S.rightRipple - dt * 4.5);
-  S.centerImpact = Math.max(0, S.centerImpact - dt * 5.2);
+  if (boot !== "none") {
+    bootTimer += dt; spinClock += dt;
+    emerge = 1; velEmerge = 0; visAlpha = 1;
 
-  S.blend += ((isLoading ? 1 : 0) - S.blend) * Math.min(1, dt * 11);
-  if (isLoading || S.blend > 0.05) S.clock += dt;
-
-  if (isLoading || S.blend > 0.15) {
-    const p = (S.clock % PERIOD) / PERIOD;
-    S.phase = p;
-    if (S.lastPhase < 0.23 && p >= 0.23) { S.vBR = 122; S.vRec = 48; S.rightRipple = 1; }
-    if (S.lastPhase < 0.50 && p >= 0.50) { S.centerImpact = 1; }
-    if (S.lastPhase < 0.73 && p >= 0.73) { S.vBL = 122; S.vRec = -48; S.leftRipple = 1; }
-    if (p < S.lastPhase) { S.centerImpact = 1; }
-    S.lastPhase = p;
+    if (boot === "center") {
+      capLeftX = centerLeftX; capCy = midY; capW = CENTER_W; capH = ACTIVE_H; flush = 0;
+      if (flyRequested && bootTimer >= 0.95) { boot = "to-right"; bootTimer = 0; }
+    } else if (boot === "to-right") {
+      const u = Math.min(1, bootTimer / 0.42), e = easeOutCubic(u);
+      capLeftX = centerLeftX + (flushLeftX - centerLeftX) * e;
+      capCy = midY;
+      capW = CENTER_W + (ACTIVE_W - CENTER_W) * e;
+      capH = ACTIVE_H;
+      flush = Math.max(0, (e - 0.45) / 0.55);
+      if (u >= 1) { boot = "snap"; bootTimer = 0; }
+    } else if (boot === "snap") {
+      capLeftX = flushLeftX; capCy = midY; capW = ACTIVE_W; capH = ACTIVE_H; flush = 1;
+      if (bootTimer >= 0.11) { boot = "to-top"; bootTimer = 0; }
+    } else if (boot === "to-top") {
+      const u = Math.min(1, bootTimer / 0.46), e = easeInOutCubic(u);
+      capLeftX = flushLeftX;
+      capCy = midY + (dockY - midY) * e;
+      capW = ACTIVE_W; capH = ACTIVE_H; flush = 1;
+      if (u >= 1) { boot = "hold"; bootTimer = 0; }
+    } else if (boot === "hold") {
+      capLeftX = flushLeftX; capCy = dockY; capW = ACTIVE_W; capH = ACTIVE_H; flush = 1;
+      if (bootTimer >= 0.35) {
+        boot = "none"; flyRequested = false;
+        isLoading = wantLoading;
+        if (isLoading) loadStartTime = Date.now();
+      }
+    }
+    activeBlend += (1 - activeBlend) * Math.min(1, dt * 18);
+    return;
   }
+
+  const target = isLoading ? 1 : 0;
+  const stiff = target === 1 ? 195 : 175;
+  const damp = target === 1 ? 19 : 22;
+  velEmerge = (velEmerge + (target - emerge) * stiff * dt) * Math.exp(-damp * dt);
+  emerge += velEmerge * dt;
+
+  if (isLoading || emerge > 0.08) spinClock += dt;
+
+  const ce = clamp(emerge, 0, 1.12);
+  const tW = IDLE_W + (ACTIVE_W - IDLE_W) * ce;
+  const tH = IDLE_H + (ACTIVE_H - IDLE_H) * ce;
+  const hiddenLeftX = viewW + 20;
+  const tLeft = hiddenLeftX + (flushLeftX - hiddenLeftX) * emerge;
+
+  capW += (tW - capW) * Math.min(1, dt * 22);
+  capH += (tH - capH) * Math.min(1, dt * 22);
+  capLeftX += (tLeft - capLeftX) * Math.min(1, dt * 26);
+  capCy += (dockY - capCy) * Math.min(1, dt * 22);
+  flush = 1;
+
+  visAlpha = clamp((emerge - 0.08) / 0.28, 0, 1);
+  const tb = emerge < 0.22 ? 0 : Math.min(1, (emerge - 0.22) / 0.45);
+  activeBlend += (tb - activeBlend) * Math.min(1, dt * 16);
 }
 
-function capsulePath(x, y, w, h, bL, bR) {
-  const cy = y + h / 2, r = h / 2, k = 0.55228;
-  const leftX = x - bL, rightX = x + w + bR;
+function traceMorphCapsule(x, y, w, h, fl) {
+  const rL = Math.min(w, h) / 2;
+  const rR = rL * (1 - fl);
+  const rightX = fl > 0.05 ? Math.max(x + w, x + w + fl * 4) : x + w;
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.bezierCurveTo(x + w - r + r * k, y, rightX, cy - r * k, rightX, cy);
-  ctx.bezierCurveTo(rightX, cy + r * k, x + w - r + r * k, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h);
-  ctx.bezierCurveTo(x + r - r * k, y + h, leftX, cy + r * k, leftX, cy);
-  ctx.bezierCurveTo(leftX, cy - r * k, x + r - r * k, y, x + r, y);
+  ctx.moveTo(x + rL, y);
+  if (rR < 0.5) {
+    ctx.lineTo(rightX, y);
+    ctx.lineTo(rightX, y + h);
+  } else {
+    ctx.lineTo(rightX - rR, y);
+    ctx.arcTo(rightX, y, rightX, y + rR, rR);
+    ctx.lineTo(rightX, y + h - rR);
+    ctx.arcTo(rightX, y + h, rightX - rR, y + h, rR);
+  }
+  ctx.lineTo(x + rL, y + h);
+  ctx.arcTo(x, y + h, x, y + h - rL, rL);
+  ctx.arcTo(x, y, x + rL, y, rL);
   ctx.closePath();
 }
 
-function marble(mx, my, r, sx, sy, color, alpha) {
-  if (r <= 0.2 || alpha <= 0.01) return;
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.fillStyle = "rgba(0,0,0,0.35)";
-  ctx.beginPath();
-  ctx.ellipse(mx, my + r + 2.2, r * sx * 0.72, 1.3, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.translate(mx, my);
-  ctx.scale(sx, sy);
-  ctx.fillStyle = color;
-  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = "rgba(255,255,255,0.34)";
-  ctx.beginPath(); ctx.arc(-r * 0.28, -r * 0.3, r * 0.28, 0, Math.PI * 2); ctx.fill();
-  ctx.restore();
-}
-
-function draw() {
+function draw(t) {
   if (!ctx) return;
-  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
-  const cx0 = VIEW_W / 2, cy = VIEW_H / 2;
-  const tb = S.bL + S.bR;
-  const w = S.capW - tb * 0.08, h = CAP_H - tb * 0.24;
-  const cx = cx0 + S.rec;
-  const x = cx - w / 2, y = cy - h / 2;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.restore();
+  if (visAlpha <= 0.004) return;
+
+  const x = capLeftX, y = capCy - capH / 2;
 
   ctx.save();
-  capsulePath(x, y, w, h, S.bL, S.bR);
-  ctx.fillStyle = FILL; ctx.fill();
-  ctx.lineWidth = 1; ctx.strokeStyle = STROKE; ctx.stroke();
-  ctx.clip();
-  drawBumper(x, w, cx, cy);
+  ctx.globalAlpha = visAlpha;
+  ctx.shadowColor = "rgba(0,0,0,0.42)";
+  ctx.shadowBlur = 16;
+  ctx.shadowOffsetY = 5;
+
+  traceMorphCapsule(x, y, capW, capH, flush);
+  ctx.fillStyle = "rgba(22,22,29,0.96)";
+  ctx.fill();
+
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  if (flush > 0.95) {
+    const r = capH / 2;
+    const rightEdge = Math.max(viewW + 4, x + capW);
+    ctx.beginPath();
+    ctx.moveTo(rightEdge, y);
+    ctx.lineTo(x + r, y);
+    ctx.arcTo(x, y, x, y + r, r);
+    ctx.arcTo(x, y + capH, x + r, y + capH, r);
+    ctx.lineTo(rightEdge, y + capH);
+    ctx.stroke();
+  } else {
+    ctx.stroke();
+  }
+
+  if (activeBlend > 0.01) {
+    traceMorphCapsule(x, y, capW, capH, flush);
+    ctx.clip();
+    const centerOrbX = x + capW / 2;
+    const flushOrbX = x + Math.min(capW * 0.44, capH * 0.56);
+    drawNeonSpinner(centerOrbX + (flushOrbX - centerOrbX) * flush, capCy, t);
+  }
   ctx.restore();
 }
 
-function drawBumper(x, w, cx, cy) {
-  const blend = S.blend, p = S.phase;
-  const rActive = 5.1, rIdle = 3.1;
-  const maxDist = (w / 2) - rActive - 6.5;
+function drawNeonSpinner(cx, cy, t) {
+  const pulse = 0.5 + 0.5 * Math.sin(t * 4.2);
+  const a = activeBlend;
 
-  // idle wordmark
-  const ta = Math.max(0, 1 - blend * 2.4);
-  if (ta > 0.01) {
-    ctx.save();
-    ctx.globalAlpha = ta * 0.92;
-    ctx.fillStyle = INK;
-    ctx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
-    ctx.textBaseline = "middle";
-    ctx.fillText("Flare", x + 29 + blend * 8, cy + 0.5);
-    ctx.restore();
-  }
+  const glow = ctx.createRadialGradient(cx, cy, 1, cx, cy, 13.5);
+  glow.addColorStop(0, `rgba(${NEON}, ${(0.34 + 0.10 * pulse) * a})`);
+  glow.addColorStop(0.55, `rgba(${NEON}, ${0.11 * a})`);
+  glow.addColorStop(1, `rgba(${NEON}, 0)`);
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(cx, cy, 13.5, 0, Math.PI * 2); ctx.fill();
 
-  let lx = cx - rActive - 0.5, rx = cx + rActive + 0.5;
-  let sxL = 1, syL = 1, sxR = 1, syR = 1;
+  const spinR = 8.6;
+  ctx.strokeStyle = `rgba(${NEON}, ${0.16 * a})`;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.arc(cx, cy, spinR, 0, Math.PI * 2); ctx.stroke();
 
-  if (p < 0.5) {
-    if (p < 0.23) {
-      const u = p / 0.23, t = Math.pow(u, 0.72);
-      rx = (cx + rActive + 0.5) + t * (maxDist - rActive);
-      sxR = 1 + 0.18 * (1 - u); syR = 1 / Math.sqrt(sxR);
-    } else if (p < 0.29) {
-      const u = (p - 0.23) / 0.06, sq = Math.sin(u * Math.PI);
-      rx = cx + maxDist + sq * 1.4; sxR = 1 - 0.38 * sq; syR = 1 + 0.34 * sq;
-    } else {
-      const u = (p - 0.29) / 0.21, t = 1 - Math.pow(u, 1.55);
-      rx = (cx + rActive + 0.5) + t * (maxDist - rActive);
-      sxR = 1 + 0.16 * u; syR = 1 / Math.sqrt(sxR);
-    }
-    if (p < 0.10) lx -= Math.sin((p / 0.10) * Math.PI) * 1.6;
-  } else {
-    if (p < 0.73) {
-      const u = (p - 0.50) / 0.23, t = Math.pow(u, 0.72);
-      lx = (cx - rActive - 0.5) - t * (maxDist - rActive);
-      sxL = 1 + 0.18 * (1 - u); syL = 1 / Math.sqrt(sxL);
-    } else if (p < 0.79) {
-      const u = (p - 0.73) / 0.06, sq = Math.sin(u * Math.PI);
-      lx = cx - maxDist - sq * 1.4; sxL = 1 - 0.38 * sq; syL = 1 + 0.34 * sq;
-    } else {
-      const u = (p - 0.79) / 0.21, t = 1 - Math.pow(u, 1.55);
-      lx = (cx - rActive - 0.5) - t * (maxDist - rActive);
-      sxL = 1 + 0.16 * u; syL = 1 / Math.sqrt(sxL);
-    }
-    if (p < 0.60) rx += Math.sin(((p - 0.50) / 0.10) * Math.PI) * 1.6;
-  }
+  const startAngle = spinClock * 5.2;
+  ctx.strokeStyle = `rgba(${NEON}, ${(0.95 * a).toFixed(3)})`;
+  ctx.lineWidth = 1.9;
+  ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(cx, cy, spinR, startAngle, startAngle + Math.PI * 0.92); ctx.stroke();
 
-  const idleDotX = x + 18;
-  const emberX = idleDotX + (lx - idleDotX) * blend;
-  const emberR = rIdle * (1 - blend) + rActive * blend;
-  const emberSx = 1 + (sxL - 1) * blend, emberSy = 1 + (syL - 1) * blend;
-
-  // ripples
-  if (blend > 0.1) {
-    if (S.centerImpact > 0.02) {
-      const prog = 1 - S.centerImpact;
-      ctx.save(); ctx.strokeStyle = INK; ctx.globalAlpha = S.centerImpact * blend * 0.28; ctx.lineWidth = 1.1;
-      ctx.beginPath(); ctx.arc(cx, cy, 3 + prog * 9, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
-    }
-    if (S.leftRipple > 0.02) {
-      const prog = 1 - S.leftRipple;
-      ctx.save(); ctx.strokeStyle = EMBER; ctx.globalAlpha = S.leftRipple * blend * 0.42; ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(x + 4, cy, 5 + prog * 10, -0.9, 0.9); ctx.stroke(); ctx.restore();
-    }
-    if (S.rightRipple > 0.02) {
-      const prog = 1 - S.rightRipple;
-      ctx.save(); ctx.strokeStyle = INK; ctx.globalAlpha = S.rightRipple * blend * 0.34; ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(x + w - 4, cy, 5 + prog * 10, Math.PI - 0.9, Math.PI + 0.9); ctx.stroke(); ctx.restore();
-    }
-  }
-
-  if (blend > 0.03) marble(rx, cy, rActive * Math.min(1, blend * 1.15), sxR, syR, INK, blend);
-  marble(emberX, cy, emberR, emberSx, emberSy, EMBER, 1);
+  const orbR = 3.6 + pulse * 0.35;
+  ctx.fillStyle = `rgba(${NEON}, ${a})`;
+  ctx.beginPath(); ctx.arc(cx, cy, orbR, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = `rgba(255,255,255,${0.72 * a})`;
+  ctx.beginPath(); ctx.arc(cx, cy, orbR * 0.42, 0, Math.PI * 2); ctx.fill();
 }
 
 export const AmbientIsland = {
+  /** Boot: centered pill until flyToTop(). */
+  setupInitialHeroState() {
+    if (!init()) { setTimeout(() => this.setupInitialHeroState(), 50); return; }
+    if (pendingExitTimeout) { clearTimeout(pendingExitTimeout); pendingExitTimeout = null; }
+    heroCentered = true; flyRequested = false;
+    boot = "center"; bootTimer = 0;
+    wantLoading = false; isLoading = false;
+    emerge = 1; velEmerge = 0; spinClock = 0; flush = 0;
+    placed = true;
+    capW = CENTER_W; capH = ACTIVE_H;
+    capLeftX = viewW / 2 - CENTER_W / 2;
+    capCy = viewH / 2;
+    start();
+  },
+
+  /** Content ready: right edge -> flush -> up to the dock -> tuck away. */
+  flyToTop() {
+    if (!heroCentered) return;
+    heroCentered = false;
+    flyRequested = true;
+    start();
+  },
+
   setLoading(loading) {
+    if (boot !== "none") { wantLoading = loading; return; }
     if (isLoading === loading) return;
     if (pendingExitTimeout) { clearTimeout(pendingExitTimeout); pendingExitTimeout = null; }
 
     if (loading) {
       isLoading = true;
       loadStartTime = Date.now();
-      S.clock = 0; S.lastPhase = 0;
+      spinClock = 0;
       start();
     } else {
       const elapsed = Date.now() - loadStartTime;
       if (elapsed < MIN_DISPLAY_MS) {
-        pendingExitTimeout = setTimeout(() => this._stopLoading(), MIN_DISPLAY_MS - elapsed);
+        pendingExitTimeout = setTimeout(() => { isLoading = false; pendingExitTimeout = null; start(); }, MIN_DISPLAY_MS - elapsed);
       } else {
-        this._stopLoading();
+        isLoading = false;
+        start();
       }
     }
-  },
-
-  _stopLoading() {
-    isLoading = false;
-    start();
   }
 };
