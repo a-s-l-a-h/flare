@@ -43,6 +43,8 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
     // What the current content screen / show_dock / hide_dock asked for. Overlay errors
     // hide the dock temporarily and then restore THIS value.
     private var dockDesiredVisible = true
+    // true if joining flare:dock failed; keeps the dock hidden until a later join succeeds.
+    private var dockBroken = false
 
     private var socket: PhoenixChannelClient.PhoenixSocket?
     public var wsUrl: String = ""
@@ -424,6 +426,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
     /// Joins "flare:dock" once per socket (and again after reconnect / token rebuild).
     private func joinDock() {
         if dockMount.channel == nil || dockMount.channel!.isClosed {
+            dockBroken = false
             joinChannel(mount: dockMount, screenName: "dock", params: nil)
         }
     }
@@ -482,6 +485,10 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
 
     private func handleInit(envelope: [String: Any], region: String) {
         guard let m = lookupMount(region) else { return }
+        if region == "dock" && dockBroken {
+            dockBroken = false
+            setDockVisible(dockDesiredVisible)
+        }
         var parsed = FlareEnvelope.fromInit(envelope)
 
         // ══ LAYOUT HASH CACHE ══
@@ -802,7 +809,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
 
     private func applyDockHidden(_ hidden: Bool) {
         UIView.animate(withDuration: 0.25) {
-            self.dockMount.container.isHidden = hidden
+            self.dockMount.container.isHidden = hidden || self.dockBroken
             self.view.layoutIfNeeded()
         }
     }
@@ -1058,6 +1065,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
                 showScreenErrorFallback(mount: contentMount, message: "Could not load screen: \(screenName)", onRetry: { [weak self] in self?.retryCurrentScreen() })
             }
         } else {
+            dockBroken = true
             dockMount.container.isHidden = true
         }
     }

@@ -602,7 +602,8 @@ def handle_info(_m, socket), do: {:noreply, socket}
 - All three clients paint the dock container background (`#ffffff` light / `#1c1c2e` dark, synced both at startup and on `toggle_dark_mode`) so the sidebar fills full height even though `dock.json` root uses `wrap_content` height.
 - The framework has exactly two mounts, content and dock; there is no region abstraction.
 - **Ambient Island & Transition Overlay (built into all three clients):**
-  - All three clients render a two-marble "rubber bumper" `AmbientIsland` (`90` idle / `156` active × `34` capsule inside a `156×40` viewport, `4dp/pt/px` top offset; Android/iOS expose `setupInitialHeroState()`, `flyToTop()`, `setLoading(boolean)`; Web exposes `setLoading(bool)`).
+  - All three clients draw a small neon spinner "island" on a full-screen, non-interactive layer (Web: `<canvas id="flare-ambient-island">`, Android: `AmbientIslandView`, iOS: `AmbientIslandView`). Idle: hidden. Loading: it slides out flush from the **top-right** screen edge (just below the status bar) and spins. Boot: it starts as a **centered pill**; when the first content screen is ready (`flyToTop()`) it moves to the right edge, up to the top, and tucks away.
+  - API: Android/iOS `setupInitialHeroState()`, `flyToTop()`, `setLoading(boolean)`; Web `AmbientIsland.setupInitialHeroState()`, `.flyToTop()`, `.setLoading(bool)`. While the boot pill is still centered, `setLoading()` is only remembered (applied after the fly-away), so any code path that shows an error screen during boot must call `flyToTop()` first. The clients already do this (Web's `TransitionOverlay.showError()` included).
   - `TransitionOverlay` tracks `errorVisible` on all three clients so the dock (restoring the screen's own `dock:` value, not blindly showing it) is only restored on hide if an error or connection-lost state actually hid it.
 - **Template dock:**
 ```elixir
@@ -849,17 +850,19 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, dock: true`
 20. **Android emulator host** is `10.0.2.2`; iOS simulator uses `localhost`.
 21. **Responsive `local_wide_screen` & dock container colors:** All three clients initialize and update `local_wide_screen` automatically (`min-width: 768px` on Web, `R.bool.flare_wide_dock` on Android, `horizontalSizeClass == .regular` on iOS) and paint the dock container `#ffffff` / `#1c1c2e` on startup and on `toggle_dark_mode`.
 22. **No drawer local intercepts:** `open_drawer`, `close_drawer`, `open_end_drawer`, `close_end_drawer` were removed from all three clients; only `toggle_dark_mode` is handled as a local-only `flare://action` intercept.
+23. **Dock join failure:** if `flare:dock` fails to join (e.g. `"dock"` is not registered in the router), the dock stays hidden on all three clients, even on `dock: true` screens (Web `_dockBroken`, Android/iOS `dockBroken`). It is shown again if a later rejoin succeeds. Always register `screen "dock", ...` in the router.
+24. **Boot-time errors and the island:** if the first screen never loads, the centered boot island is sent to the top by the error paths (`flyToTop()`), on Web also from `TransitionOverlay.showError()`. Android/iOS suppress the overlay's own 8 s timeout error card before the first successful load and escalate through the connection-lost fallback instead.
 
 ---
 
 ## 13. Outdated documentation: ignore these
-- `Flare.Commands` (`commands.ex`) still exists but targets `socket.commands`, which no longer exists → `KeyError`. Anything mentioning `store_token`, `clear_storage`, `push_command_to_user`, `"commands"` envelopes, or `Phoenix.Token` signing is outdated. Real names: `Flare.Directives`, `store_login_token`, `clear_login_token`, `push_directive_to_client`, `"directives"`.
+- `Flare.Commands` (`commands.ex`) was **removed** from the framework. Anything mentioning it, `store_token`, `clear_storage`, `push_command_to_user`, `"commands"` envelopes, or `Phoenix.Token` signing is outdated. Real names: `Flare.Directives`, `store_login_token`, `clear_login_token`, `push_directive_to_client`, `"directives"`.
 - `Flare.UserState` is now **`Flare.UserStateStore`** (it also holds the screen API). Docs/READMEs that say "UserState GenServer started at join", "cached flare_ values are already in socket.assigns", or "restored from state JSON declarations" are outdated.
 - `config :flare, auto_persist: ...` was removed. Any doc mentioning it is outdated.
 - README claim that demo credentials bypass the DB: outdated (template uses `users`/`identities`).
 - `flare_demo`/`FlareDemo.AuthController` in older docs: use the template's `AuthController`.
 - Main README "iOS client not yet implemented": outdated — `flare-ios-client/` exists.
-- Any older doc mentioning `bottom_bar`, `top_bar`, `drawer`, `end_drawer`, `overlay`, `flare_overlay_visible`, `open_drawer`/`close_drawer`/`open_end_drawer`/`close_end_drawer`, `local_drawer_open`/`local_end_drawer_open`, `hide_scaffold`, `show_scaffold`, `scaffold:`, or `com.example.flare_android_client.TransitionOverlayView` (real: `dev.flareframework.client.TransitionOverlayView`) is outdated — those regions, drawer intercepts, and names were replaced by `dock`, `hide_dock`, `show_dock`, and `dock:`.
+- Any older doc mentioning `bottom_bar`, `top_bar`, `drawer`, `end_drawer`, `overlay`, `flare_overlay_visible`, `open_drawer`/`close_drawer`/`open_end_drawer`/`close_end_drawer`, `local_drawer_open`/`local_end_drawer_open`, `hide_scaffold`, `show_scaffold`, `scaffold:`, `persistentScreens`/`scaffoldRegions`, or `com.example.flare_android_client.TransitionOverlayView` (real: `dev.flareframework.client.TransitionOverlayView`) is outdated — those regions, drawer intercepts, and names were replaced by `dock`, `hide_dock`, `show_dock`, and `dock:`.
 - `Flare_Client_Local_Engine_Protocol.md` file-layout section (§16) lists old paths (`flare/plugin/…`, `src/js/…`) and `FlareCommandHandler`; real: `dev/flareframework/client/flare/{plugin,task,export,nativepane,channel,cache}/…`, `src/flareclient/…`, `FlareServerDirectiveHandler`. Its `expect_fields` description predates the iOS URL variant (§5.4 C).
 - `config :flare, endpoint:` in template config is unused.
 - Client comments saying "server issues a guest token on first connect" are outdated; token-less connects are rejected.
@@ -891,6 +894,7 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, dock: true`
 | Loop row action has empty params | Loop variable used in `payload` instead of `url` |
 | Plugin works on Android/Web, not iOS | Params/`expect_fields` only in `payload` (iOS needs URL form) |
 | Tap does nothing, button stays dim ~10 s | Server sent no reply (malformed event) → push timeout |
+| Dock never appears | `screen "dock", ...` missing from the router (join failed, dock hidden, §12 #23) |
 | Dock disappears/stays wrong size across tablet/desktop resize | Layout ignored `local_wide_screen` or used fixed height in sidebar mode instead of `wrap_content` |
 | `open_drawer` / `close_drawer` tap spins or hits server | Drawer intercepts were removed; use `dock` + `local_wide_screen` or server-driven UI |
 

@@ -137,6 +137,9 @@ class TransitionOverlay {
     this.lottieEl.style.display = "none";
 
     AmbientIsland.setLoading(false);
+    // During first boot the island is still the centered pill; send it away
+    // so it doesn't sit on top of the error card. No-op if not in hero mode.
+    AmbientIsland.flyToTop();
 
     // If connection lost layout is active, don't flash native error card on top
     if (this.connectionLostEl && this.connectionLostEl.style.display === "block" && this.connectionLostEl.childElementCount > 0) {
@@ -404,11 +407,7 @@ export class FlareClient {
     });
   }
 
-  // ---------------------------------------------------------------------------
-  // _joinPersistentScreens — join every configured region once. These
-  // channels are never left by navigateTo(); only _handleAuthFailure() tears
-  // them down (on logout / session expiry).
-  // ---------------------------------------------------------------------------
+
     // ---------------------------------------------------------------------------
   // _joinDock — joins "flare:dock" once; never left by navigateTo(). On socket
   // reconnect an errored channel rejoins itself, so we only create a channel when
@@ -1065,13 +1064,7 @@ export class FlareClient {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // _executeCommand — process server-sent instructions in order
-  //
-  // IMPORTANT: "navigate" ALWAYS targets the primary content mount, regardless 
-  // of which mount's channel the command arrived on. This lets a bottom-bar 
-  // tap route navigation to the main content area.
-  // ---------------------------------------------------------------------------
+
 
   // ---------------------------------------------------------------------------
   // _clearAllPending — clear every currently in-flight per-action pending var
@@ -1086,12 +1079,7 @@ export class FlareClient {
     mount.pendingActions.clear();
   }
 
-  // ---------------------------------------------------------------------------
-  // _applyScaffold — show/hide scaffold region containers based on the current
-  // content screen's declared "scaffold" list from the router. Regions listed
-  // in scaffoldRegions but NOT in scaffoldList are hidden; everything else
-  // (e.g. "overlay") is left untouched.
-  // ---------------------------------------------------------------------------
+
   // ---------------------------------------------------------------------------
   // Dock visibility. _setDockVisible records what the screen / directive / task
   // wants. _applyDock only changes the DOM (also used by the error overlay).

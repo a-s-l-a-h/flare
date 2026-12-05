@@ -16,7 +16,7 @@
 /**
  * @param {Object} directive - a single { type, payload } entry from envelope.directives
  * @param {FlareClient} client - the owning FlareClient instance, for callbacks
- *   that need to touch client state (navigate, token, scaffold, etc.)
+ *   that need to touch client state (navigate, token, dock, etc.)
  */
 export function executeDirective(directive, client) {
   client.log(`⚡ Directive: ${directive.type}`, directive.payload);

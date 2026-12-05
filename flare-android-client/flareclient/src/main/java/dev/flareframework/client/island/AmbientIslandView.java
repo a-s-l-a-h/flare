@@ -46,6 +46,7 @@ public class AmbientIslandView extends View {
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint orbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
+    private final Path openPath = new Path();
     private final RectF oval = new RectF();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -335,7 +336,8 @@ public class AmbientIslandView extends View {
             // open stroke on the right edge: no visible seam against the screen edge
             float r = capH / 2f;
             float rightEdge = Math.max(vw + 4f, x + capW);
-            Path open = new Path();
+            Path open = openPath;
+            open.reset();
             open.moveTo(rightEdge, y);
             open.lineTo(x + r, y);
             oval.set(x, y, x + capH, y + capH);

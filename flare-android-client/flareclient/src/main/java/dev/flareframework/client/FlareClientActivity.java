@@ -231,6 +231,8 @@ public class FlareClientActivity extends AppCompatActivity {
     // What the current content screen / show_dock / hide_dock asked for.
     // TransitionOverlay error states hide the dock temporarily and restore THIS.
     private boolean dockDesiredVisible = true;
+    // true if joining flare:dock failed; keeps the dock hidden until a later join succeeds.
+    private boolean dockBroken = false;
 
     // ── Views (Android-only, no mount equivalent needed) ────────────────────────
     private TransitionOverlayView transitionOverlay; // navigation loading animation + error card
@@ -798,6 +800,7 @@ public class FlareClientActivity extends AppCompatActivity {
      */
     private void joinDock() {
         if (dockMount != null && (dockMount.channel == null || dockMount.channel.isClosed())) {
+            dockBroken = false;
             joinChannel(dockMount, "dock", null, null);
         }
     }
@@ -1239,6 +1242,7 @@ public class FlareClientActivity extends AppCompatActivity {
             // A dock join failure must never block the content screen: just hide the dock.
             Log.e(TAG, "Failed to join dock channel: flare:" + screenName);
             if (mount == dockMount) {
+                dockBroken = true;
                 runOnUiThread(() -> dockMount.container.setVisibility(View.GONE));
             }
         }
@@ -1300,6 +1304,12 @@ public class FlareClientActivity extends AppCompatActivity {
 
         try {
             FlareEnvelope parsed = FlareEnvelope.fromInit(envelope);
+
+            // Dock joined successfully after an earlier failure: un-break it.
+            if (mount == dockMount && dockBroken) {
+                dockBroken = false;
+                setDockVisible(dockDesiredVisible);
+            }
 
             // ══ LAYOUT HASH CACHE ═════════════════════════════════════════
             // By the time we get here the server has ALREADY authenticated,
@@ -2012,7 +2022,7 @@ public class FlareClientActivity extends AppCompatActivity {
     public void setDockVisible(boolean visible) {
         dockDesiredVisible = visible;
         runOnUiThread(() -> {
-            if (dockMount != null) dockMount.container.setVisibility(visible ? View.VISIBLE : View.GONE);
+            if (dockMount != null) dockMount.container.setVisibility(visible && !dockBroken ? View.VISIBLE : View.GONE);
         });
     }
 
@@ -2031,7 +2041,7 @@ public class FlareClientActivity extends AppCompatActivity {
     private void restoreDock() {
         runOnUiThread(() -> {
             if (dockMount != null) {
-                dockMount.container.setVisibility(dockDesiredVisible ? View.VISIBLE : View.GONE);
+                dockMount.container.setVisibility(dockDesiredVisible && !dockBroken ? View.VISIBLE : View.GONE);
             }
         });
     }

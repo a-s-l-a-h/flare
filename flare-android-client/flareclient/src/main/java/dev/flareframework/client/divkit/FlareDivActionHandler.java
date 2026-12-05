@@ -109,7 +109,7 @@ public class FlareDivActionHandler extends DivActionHandler {
          *
          * MULTI-MOUNT UPDATE: now also passes the DivViewFacade that triggered
          * the action. FlareClientActivity uses this to figure out which Mount
-         * (content / bottom_bar / top_bar / drawer / end_drawer / overlay) owns
+         * (content / dock) owns
          * the tap, so the event gets pushed on the CORRECT Phoenix channel and
          * the CORRECT mount's pending-action set is used — a tap in flight on
          * the bottom bar must never block a tap on the main content screen.

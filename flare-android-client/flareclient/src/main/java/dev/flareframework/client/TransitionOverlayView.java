@@ -52,9 +52,9 @@ public class TransitionOverlayView extends FrameLayout {
     private Runnable onSignOut;
 
     // Fired when the error card becomes visible / is fully dismissed — lets
-    // FlareClientActivity hide persistent scaffold regions that are no
-    // longer actually tappable underneath this full-screen overlay, and
-    // restore them once it's gone. Deliberately NOT fired by show() (the
+    // FlareClientActivity hide the dock (no longer tappable underneath
+    // this full-screen overlay) and restore it once it's gone.
+    // Deliberately NOT fired by show() (the
     // ordinary loading spinner) — only by showError()/doHide().
     private Runnable onErrorShown;
     private Runnable onErrorHidden;
