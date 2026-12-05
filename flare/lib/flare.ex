@@ -166,9 +166,21 @@ defmodule Flare do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Broadcasts state changes to every user currently viewing a specific screen.
+  Broadcasts state changes to EVERY user currently viewing a screen, no matter
+  who they are. Only use it for data that is truly identical for 100% of
+  viewers (flash sale banner, maintenance notice).
 
-  Useful for global events like flash sales, announcements, or live counters.
+  Choose the narrowest option that fits:
+
+    * one user, one screen            -> `push_to_user/3`
+    * same user, other devices/screens -> `cross_device_update/3` or `sync_user_state/2`
+    * several users sharing one room/entity (chat room, order, auction item)
+                                       -> override `topic/2` on the screen and use
+                                          `broadcast_to_topic/2`
+
+  WARNING: if the screen overrides `topic/2`, its viewers are subscribed to the
+  custom topic, NOT the screen-name topic, so this function reaches nobody.
+  Use `broadcast_to_topic/2` for those screens.
 
   ## Example
 
