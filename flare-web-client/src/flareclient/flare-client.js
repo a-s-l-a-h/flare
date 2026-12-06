@@ -1151,9 +1151,15 @@ export class FlareClient {
   _showConnectionLostFallback(message) {
     AmbientIsland.flyToTop();
     try {
-      if (!this.transitionOverlay.connectionLostEl) throw new Error("no #flare-transition-connection-lost element");
-      this._renderFallback(this.transitionOverlay.connectionLostEl, connectionLostScreenJson, "local_connection_lost_message", message);
-      this.transitionOverlay.showConnectionLostFallback();
+      const connEl = this.transitionOverlay.connectionLostEl;
+      if (!connEl) throw new Error("no #flare-transition-connection-lost element");
+      if (this.transitionOverlay.isVisible() && connEl.style.display === "block" && connEl.childElementCount > 0) {
+        // Already showing: just update the text, don't wipe and re-render.
+        this._setVariable("local_connection_lost_message", "string", message);
+      } else {
+        this._renderFallback(connEl, connectionLostScreenJson, "local_connection_lost_message", message);
+      }
+      this.transitionOverlay.showConnectionLostFallback(); // always: clears timeout + spinner
     } catch (e) {
       console.error("[Flare] Failed to render connection-lost screen — falling back to native error card", e);
       this.transitionOverlay.showError(message, () => this._retryCurrentScreen());
@@ -1393,12 +1399,12 @@ export class FlareClient {
     localStorage.removeItem("flare_token");
     this.token = null;
 
-    // Cancel any in-flight navigation/retry state and force-hide the
-    // transition overlay immediately — this is what was causing the
-    // "Connection lost / Retry" popup + crash on logout.
+    // Cancel pending retry state and the overlay's timeout, but keep the
+    // overlay covering the screen until window.location.href = "/" replaces
+    // the page, so the underlying screen never flashes.
     this._pendingScreenName = null;
     this._pendingParams     = null;
-    this.transitionOverlay.forceHide();
+    this.transitionOverlay._clearTimeout();
 
     if (this.content.channel) {
       this.content.channel.leave();
