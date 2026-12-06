@@ -245,6 +245,14 @@ export class FlareClient {
     this.hasEverLoadedContent = false;
     this.reconnectFailureStreak = 0;
 
+    // "Welcome back" support (mirrors Android's isResumingFromBackground).
+    // _wasHidden: the tab was hidden / page restored from the back-forward
+    //             cache since the last successful screen load.
+    // _resumingFromBackground: we are currently recovering from that.
+    // Both are cleared in _handleInit() once content has loaded again.
+    this._wasHidden = false;
+    this._resumingFromBackground = false;
+
     // "content" is the primary mount that navigateTo() swaps out.
     this.content = this._makeMount(config.rootEl, null);
 
@@ -313,6 +321,10 @@ export class FlareClient {
     window.addEventListener("popstate", () => {
       this.navigateTo(this._screenFromUrl(), this._paramsFromUrl());
     });
+
+    // Detect the tab being hidden / restored so we can show "Welcome back"
+    // instead of a hard "No internet connection" screen.
+    this._setupResumeHandling();
   }
 
   log(msg, data = "") {
@@ -384,11 +396,22 @@ export class FlareClient {
       }
     });
 
-    this.socket.onClose(() => {
-      this.log("❌ WebSocket closed");
+    this.socket.onClose((event) => {
+      const code = event && event.code;
+      this.log(`❌ WebSocket closed (code=${code})`);
       if (this._intentionalDisconnect) {
         this._intentionalDisconnect = false;
         return;
+      }
+
+      // BUGFIX: phoenix.js skips its own auto-reconnect when the close code
+      // is 1000 (it assumes only WE send 1000). A server / Cloudflare close
+      // with 1000 would then leave the socket dead forever. Schedule the
+      // reconnect ourselves. scheduleTimeout() cancels any previously
+      // scheduled attempt first, so this is harmless if phoenix.js already
+      // scheduled one. Our own disconnect (logout) returned above.
+      if (code === 1000 && this.socket && this.socket.reconnectTimer) {
+        this.socket.reconnectTimer.scheduleTimeout();
       }
 
       this.reconnectFailureStreak++;
@@ -402,7 +425,9 @@ export class FlareClient {
         return;
       }
 
-      // If content has loaded before, show the fallback screen
+      // Content has loaded before. _showConnectionLostFallback() decides
+      // between "Welcome back" (we were hidden / restored) and
+      // "No internet connection" (real outage, or 3+ failed attempts).
       this._showConnectionLostFallback("Connection lost. Reconnecting…");
     });
   }
@@ -713,6 +738,10 @@ export class FlareClient {
 
       this.hasEverLoadedContent = true;
       this.reconnectFailureStreak = 0;
+      // Recovered: leave "Welcome back" mode so a future real outage shows
+      // "No internet connection" again.
+      this._wasHidden = false;
+      this._resumingFromBackground = false;
       oldChildren.forEach(child => child.remove());
       this.transitionOverlay.hide();
       AmbientIsland.flyToTop(); // no-op unless the boot hero is still centered
@@ -1148,21 +1177,98 @@ export class FlareClient {
     if (root) { root.style.width = "100%"; root.style.height = "100%"; }
   }
 
+  // ---------------------------------------------------------------------------
+  // Resume handling — Web equivalent of Android onStop/onStart.
+  // Browsers close WebSockets of hidden tabs / pages restored from the
+  // back-forward cache. Without this the user saw a hard "No internet
+  // connection" screen on return.
+  // ---------------------------------------------------------------------------
+  _setupResumeHandling() {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        this._wasHidden = true;
+      } else {
+        this._onPageResumed();
+      }
+    });
+
+    // Page restored from the back-forward cache (user pressed Back/Forward):
+    // JS state is intact but the WebSocket is almost certainly dead.
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted) {
+        this._wasHidden = true;
+        this._onPageResumed();
+      }
+    });
+  }
+
+  _onPageResumed() {
+    // Not logged in / socket torn down / nothing loaded yet: nothing to resume.
+    if (!this.socket || !this.hasEverLoadedContent) {
+      this._wasHidden = false;
+      return;
+    }
+    if (!this._wasHidden) return;
+
+    // Quick tab switch: the socket survived, so show nothing at all.
+    if (this.socket.isConnected()) {
+      this._wasHidden = false;
+      this._resumingFromBackground = false;
+      return;
+    }
+
+    // Socket was lost while hidden: friendly "Welcome back" + spinning island.
+    this._resumingFromBackground = true;
+    this._showConnectionLostFallback(null);
+
+    // Nudge a reconnect NOW (timers are throttled in background tabs).
+    // Only when fully closed, so we don't interrupt an attempt in progress.
+    // On success the socket onOpen handler re-joins the screen and
+    // _handleInit() hides this screen and clears the resume flags.
+    const state = this.socket.connectionState && this.socket.connectionState();
+    if (state === "closed" && this.socket.reconnectTimer) {
+      this.socket.reconnectTimer.scheduleTimeout();
+    }
+  }
+
+  // Shows the local connection-lost screen in one of two modes:
+  //   "Welcome back" — we were hidden / restored, and fewer than 3 failed attempts
+  //   "No internet connection" — a real outage, or resuming but 3+ attempts failed
+  // The icon/title/message are variables so one JSON serves both modes.
   _showConnectionLostFallback(message) {
+    const resuming =
+      (this._wasHidden || this._resumingFromBackground) &&
+      this.hasEverLoadedContent &&
+      this.reconnectFailureStreak < 3;
+
+    const icon  = resuming ? "✨" : "📡";
+    const title = resuming ? "Welcome back" : "No internet connection";
+    const desc  = resuming
+      ? "Resuming your session and syncing..."
+      : (message || "Please check your network connection.");
+
     AmbientIsland.flyToTop();
     try {
       const connEl = this.transitionOverlay.connectionLostEl;
       if (!connEl) throw new Error("no #flare-transition-connection-lost element");
+
+      // Must be set BEFORE the first render so the JSON bindings resolve.
+      this._setVariable("local_connection_lost_icon", "string", icon);
+      this._setVariable("local_connection_lost_title", "string", title);
+
       if (this.transitionOverlay.isVisible() && connEl.style.display === "block" && connEl.childElementCount > 0) {
         // Already showing: just update the text, don't wipe and re-render.
-        this._setVariable("local_connection_lost_message", "string", message);
+        this._setVariable("local_connection_lost_message", "string", desc);
       } else {
-        this._renderFallback(connEl, connectionLostScreenJson, "local_connection_lost_message", message);
+        this._renderFallback(connEl, connectionLostScreenJson, "local_connection_lost_message", desc);
       }
       this.transitionOverlay.showConnectionLostFallback(); // always: clears timeout + spinner
+
+      // While resuming keep the island spinning (the overlay call above turned it off).
+      if (resuming) AmbientIsland.setLoading(true);
     } catch (e) {
       console.error("[Flare] Failed to render connection-lost screen — falling back to native error card", e);
-      this.transitionOverlay.showError(message, () => this._retryCurrentScreen());
+      this.transitionOverlay.showError(desc, () => this._retryCurrentScreen());
     }
   }
 
