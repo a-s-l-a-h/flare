@@ -90,8 +90,8 @@ public final class AmbientIslandView: UIView {
 
     public func setLoading(_ loading: Bool) {
         if boot != .none { wantLoading = loading; return }
-        if isLoading == loading { return }
         pendingExit?.cancel(); pendingExit = nil
+        if isLoading == loading { return }
 
         if loading {
             isLoading = true

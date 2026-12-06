@@ -1035,6 +1035,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         reconnectFailureStreak += 1
         if !hasEverLoadedContent {
             if reconnectFailureStreak >= 2 {
+                isResumingFromBackground = false
                 showConnectionLostFallback(message: message, onRetry: { [weak self] in self?.retryCurrentScreen() })
             }
         } else if isResumingFromBackground {
@@ -1059,6 +1060,7 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
             contentJoinFailureStreak += 1
             if !hasEverLoadedContent {
                 if contentJoinFailureStreak >= 2 {
+                    isResumingFromBackground = false
                     showConnectionLostFallback(message: "This screen isn't loading after several attempts.", onRetry: { [weak self] in self?.retryCurrentScreen() })
                 }
             } else {
@@ -1081,8 +1083,10 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         let title = isResumingFromBackground ? "Welcome back" : "No internet connection"
         let desc = isResumingFromBackground ? "Resuming your session and syncing..." : (message ?? "Please check your network connection.")
 
+        // Centered hero only before the first screen has ever loaded.
+        let shouldSpin = isResumingFromBackground && hasEverLoadedContent
         if isResumingFromBackground {
-            ambientIsland.setupInitialHeroState()
+            if !hasEverLoadedContent { ambientIsland.setupInitialHeroState() }
         } else {
             ambientIsland.flyToTop()
         }
@@ -1094,9 +1098,16 @@ public class FlareClientViewController: UIViewController, FlareDivActionCallback
         updateVariable(name: "local_connection_lost_title", value: title, commit: false)
         updateVariable(name: "local_connection_lost_message", value: desc, commit: true)
 
+        // Already showing the offline screen: text was updated via variables above.
+        if transitionOverlay.isConnectionLostVisible {
+            transitionOverlay.refreshConnectionLostFallback(loading: shouldSpin)
+            return
+        }
+
         let factory = FlareDivViewFactory(divKitComponents: divKitComponents)
         if let v = try? factory.createView(layoutJson: layoutJson) {
             transitionOverlay.showConnectionLostFallback(v)
+            if shouldSpin { ambientIsland.setLoading(true) }
         } else {
             transitionOverlay.showError(message: desc, onRetry: onRetry)
         }

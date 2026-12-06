@@ -52,6 +52,40 @@ SDKs, and how to build a new project on top of it.
 
 ---
 
+
+## Quick Setup with the Flare CLI
+
+The `flare` CLI is still early, so you don't need to put it on your `PATH`.
+Download the binary for your OS from the project's GitHub Releases into a folder
+(for example `C:\Projects\`) and run it directly with `./flare.exe` on Windows
+(or `chmod +x flare && ./flare` on macOS/Linux):
+
+```bash
+./flare.exe doctor            # check required tools (git >= 2.25, elixir, mix, node/npm)
+./flare.exe create my_app     # asks for project location (parent folder) & Flare release
+# Example prompts:
+#   Project location (parent folder) [C:\Projects]: C:\Projects\demos
+#   Choose release [1-5 or tag name] [v0.1.0]: 1
+
+# Use --workspace from the folder where flare.exe lives:
+./flare.exe --workspace C:\Projects\demos\my_app add web   # asks for client location (Enter = inside workspace)
+./flare.exe --workspace C:\Projects\demos\my_app run web   # builds web client and starts Phoenix
+```
+
+*(Before `run web`, run `mix deps.get && mix ecto.create && mix ecto.migrate` inside `my_app/my_app/`.)*
+
+Commands (pass `--workspace <path>` when running from outside a workspace):
+- `./flare.exe create [name]`: new workspace + Phoenix app (`--path`, `--version`, `--force`)
+- `./flare.exe add <web|android|ios>`: add an editable client (`--path`, `--package`, `--bundle-id`, `--client-version`, `--choose`)
+- `./flare.exe run <server|web|android|ios>`: start Phoenix; builds `web`, prints run steps for `android`/`ios`
+- `./flare.exe releases`: list available Flare versions
+- `./flare.exe doctor`: verify installed tools
+- `./flare.exe version`: print the CLI version
+
+---
+
+
+
 ## What Flare Is
 
 Flare is a Server-Driven UI (SDUI) library that sits on top of Phoenix Channels.

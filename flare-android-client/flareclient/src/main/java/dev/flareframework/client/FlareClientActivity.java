@@ -968,6 +968,7 @@ public class FlareClientActivity extends AppCompatActivity {
      * Gives the user an explicit, impossible-to-miss way out.
      */
     private void showGiveUpDialog(String message) {
+        isResumingFromBackground = false;
         // transitionOverlay already fully blocks touches and already hides
         // the bottom bar via setOnErrorVisibilityListener() (wired in
         // onCreate()) — same "fully blocking, modal" guarantee as before.
@@ -1001,7 +1002,8 @@ public class FlareClientActivity extends AppCompatActivity {
                 icon = "✨";
                 title = "Welcome back";
                 desc = "Resuming your session and syncing...";
-                if (ambientIsland != null) {
+                // Centered hero only before the first screen has ever loaded.
+                if (ambientIsland != null && !hasEverLoadedContent) {
                     ambientIsland.setupInitialHeroState();
                 }
             } else {
@@ -1021,6 +1023,10 @@ public class FlareClientActivity extends AppCompatActivity {
             FlareDivViewFactory factory = new FlareDivViewFactory(div2Context, globalVarsController);
             Div2View view = factory.createView(layoutJson);
             transitionOverlay.showConnectionLostFallback(view);
+            // The overlay call above turns the spinner off; re-enable it while resuming.
+            if (isResumingFromBackground && hasEverLoadedContent && ambientIsland != null) {
+                ambientIsland.setLoading(true);
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed to render connection_lost_screen — falling back to native error card", e);
             if (ambientIsland != null) ambientIsland.flyToTop();

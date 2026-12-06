@@ -130,9 +130,8 @@ public class AmbientIslandView extends View {
 
     public void setLoading(boolean loading) {
         if (boot != BOOT_NONE) { wantLoading = loading; return; }
-        if (this.isLoading == loading) return;
-
         if (pendingExit != null) { handler.removeCallbacks(pendingExit); pendingExit = null; }
+        if (this.isLoading == loading) return;
 
         if (loading) {
             isLoading = true;

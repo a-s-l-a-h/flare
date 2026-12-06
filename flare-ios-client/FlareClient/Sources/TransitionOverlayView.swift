@@ -147,6 +147,26 @@ public final class TransitionOverlayView: UIView {
         onErrorShown?()
     }
 
+    public var isConnectionLostVisible: Bool {
+        return isVisible && !connectionLostContainer.isHidden && !connectionLostContainer.subviews.isEmpty
+    }
+
+    /// Offline screen is already on screen: keep it, but do the same cleanup
+    /// showConnectionLostFallback(_:) does (cancel timeout, set spinner).
+    public func refreshConnectionLostFallback(loading: Bool) {
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        isVisible = true
+        isHidden = false
+        errorCard.isHidden = true
+        connectionLostContainer.isHidden = false
+        ambientIsland?.setLoading(loading)
+        if !errorVisible {
+            errorVisible = true
+            onErrorShown?()
+        }
+    }
+
     public func showConnectionLostFallback(_ view: UIView) {
         timeoutWorkItem?.cancel()
         isVisible = true
