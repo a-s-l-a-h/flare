@@ -1378,6 +1378,13 @@ public class PhoenixChannelClient {
 
         // Connection lifecycle flags
         private boolean closeWasClean = false;  // false = reconnect on unexpected close; set true only by disconnect()
+
+        // The connectClock value of the connection WE are closing ourselves
+        // (teardown). A close callback carrying this clock was started by us
+        // (heartbeat death, background pause, reconnect). Any other close
+        // callback was started by the server / Cloudflare / the network, even
+        // when its close code is 1000, and MUST trigger a reconnect.
+        private int locallyClosedClock = -1;
         private boolean disconnecting = false; // true = disconnect() is in progress
         private int connectClock = 0;     // incremented on every new connection attempt
         private int establishedConns = 0;     // how many successful connections we've had total
@@ -1798,7 +1805,9 @@ public class PhoenixChannelClient {
                             return;
                         }
                         conn = null;
-                        onConnClose(code, reason);
+                        // true only if our own teardown() closed this connection.
+                        boolean closedByUs = (clock == locallyClosedClock);
+                        onConnClose(code, reason, closedByUs);
                     });
                 }
 
@@ -1846,6 +1855,9 @@ public class PhoenixChannelClient {
 
             WebSocket toClose = conn;
             conn = null; // Immediately null so isConnected() returns false
+            // Remember that THIS connection is being closed by us, so its
+            // onClosed callback is not mistaken for a server-initiated close.
+            locallyClosedClock = connectClock;
 
             if (triesLeft <= 0 || toClose.queueSize() == 0) {
                 // Buffer is empty (or we've run out of patience) — close now
@@ -1887,19 +1899,35 @@ public class PhoenixChannelClient {
          * Called when the WebSocket closes (normal or abnormal).
          * Must run on the Handler thread.
          */
-        private void onConnClose(int code, String reason) {
-            log("transport", "Socket closed. code=" + code + " reason='" + reason + "'");
+        private void onConnClose(int code, String reason, boolean closedByUs) {
+            log("transport", "Socket closed. code=" + code + " reason='" + reason
+                    + "' closedByUs=" + closedByUs);
             // Trigger error on all live channels so they schedule rejoin
             triggerChanError();
             clearHeartbeats();
-            // Schedule reconnect unless we closed cleanly (i.e. disconnect() was called)
-            if (!closeWasClean && code != 1000) {
-                log("transport", "Abnormal close — scheduling reconnect");
+
+            // BUGFIX: previously we reconnected only when code != 1000. But a
+            // server / Cloudflare / proxy close can legitimately use code 1000.
+            // That left the socket dead forever with the old screen still
+            // visible and no reconnect, until the app was backgrounded.
+            // Rule now: reconnect unless WE closed it on purpose
+            // (disconnect() sets closeWasClean; teardown() sets closedByUs).
+            // The closedByUs cases already handle reconnecting on their own
+            // (heartbeat -> reconnectTimer, background -> onActivityResume).
+            if (!closeWasClean && !closedByUs) {
+                log("transport", "Server-initiated close — scheduling reconnect");
                 reconnectTimer.scheduleTimeout();
             }
+
+            // FlareClientActivity ignores code 1000 (it treats it as an
+            // intentional close). A server-initiated "1000" is NOT intentional,
+            // so report it as 1006 (abnormal closure) so the UI reacts.
+            // The !closeWasClean guard is defense-in-depth: an intentional
+            // disconnect() must never be reported as an abnormal close.
+            int callbackCode = (!closeWasClean && !closedByUs && code == 1000) ? 1006 : code;
             for (CloseCallback cb : new ArrayList<>(closeCbs)) {
                 try {
-                    cb.onClose(code, (reason != null) ? reason : "");
+                    cb.onClose(callbackCode, (reason != null) ? reason : "");
                 } catch (Exception ex) {
                     Log.e(TAG, "onClose callback threw", ex);
                 }
@@ -2019,7 +2047,10 @@ public class PhoenixChannelClient {
                         "No reply to heartbeat ref=" + pendingHeartbeatRef +
                                 " — connection appears dead; reconnecting");
                 pendingHeartbeatRef = null;
-                triggerChanError();
+                // onConnError = notify socket.onError() subscribers (the UI)
+                // AND triggerChanError(). A silent zombie connection used to
+                // leave the UI frozen with no indication.
+                onConnError("heartbeat timeout");
                 closeWasClean = false;
                 teardown(() -> reconnectTimer.scheduleTimeout(), 5);
                 return;
@@ -2035,7 +2066,8 @@ public class PhoenixChannelClient {
                 if (pendingHeartbeatRef == null) return; // already replied
                 log("heartbeat", "Heartbeat timeout — no reply within " + HEARTBEAT_TIMEOUT_MS + "ms");
                 pendingHeartbeatRef = null;
-                triggerChanError();
+                // Same as above: notify the UI, not just the channels.
+                onConnError("heartbeat timeout");
                 closeWasClean = false;
                 teardown(() -> reconnectTimer.scheduleTimeout(), 5);
             };

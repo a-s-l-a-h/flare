@@ -696,8 +696,18 @@ public class PhoenixChannelClient {
         private func onConnClose(code: Int, reason: String) {
             triggerChanError()
             clearHeartbeats()
-            if !closeWasClean && code != 1000 { reconnectTimer.scheduleTimeout() }
-            closeCbs.forEach { $0(code, reason) }
+            // BUGFIX: a server / Cloudflare close with code 1000 used to be
+            // ignored (no reconnect, no UI reaction). Closes we start
+            // ourselves never reach this method (the delegate ignores them
+            // because wsTask is already nil), so reconnect unless
+            // disconnect() set closeWasClean.
+            if !closeWasClean { reconnectTimer.scheduleTimeout() }
+            // FlareClientViewController ignores code 1000, so report a
+            // server-initiated "normal" close as 1006 (abnormal closure).
+            // The !closeWasClean guard is defense-in-depth: an intentional
+            // disconnect() must never be reported as an abnormal close.
+            let callbackCode = (!closeWasClean && code == 1000) ? 1006 : code
+            closeCbs.forEach { $0(callbackCode, reason) }
         }
 
         private func onConnError(reason: String) {
@@ -745,7 +755,8 @@ public class PhoenixChannelClient {
             if !isConnected { return }
             if pendingHeartbeatRef != nil {
                 pendingHeartbeatRef = nil
-                triggerChanError()
+                // Notify the UI (errorCbs) as well as the channels.
+                onConnError(reason: "heartbeat timeout")
                 closeWasClean = false
                 teardown(onDone: { [weak self] in self?.reconnectTimer.scheduleTimeout() }, triesLeft: 5)
                 return
@@ -759,7 +770,8 @@ public class PhoenixChannelClient {
                 guard let self = self else { return }
                 if self.pendingHeartbeatRef == nil { return }
                 self.pendingHeartbeatRef = nil
-                self.triggerChanError()
+                // Notify the UI (errorCbs) as well as the channels.
+                self.onConnError(reason: "heartbeat timeout")
                 self.closeWasClean = false
                 self.teardown(onDone: { self.reconnectTimer.scheduleTimeout() }, triesLeft: 5)
             }
