@@ -2,15 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -18,7 +15,7 @@ import (
 func runCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:       "run <server|web|android|ios>",
-		Short:     "Start Phoenix and build/launch a client",
+		Short:     "Start Phoenix (+ build the web client). Android / iOS: prints how to run them",
 		Args:      cobra.ExactArgs(1),
 		ValidArgs: []string{"server", "web", "android", "ios"},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -29,17 +26,22 @@ func runCmd() *cobra.Command {
 			}
 			server := m.serverDir(root)
 
-			// Validate first, so mistakes fail instantly (before the slow server start).
 			if target != "server" {
 				if err := validTarget(target); err != nil {
 					return err
 				}
-				if !m.has(target) || !dirExists(clientDir(root, target)) {
+				if !m.has(target) || !dirExists(m.clientDir(root, target)) {
 					return fmt.Errorf("the %s client is not added - run `flare add %s` first", target, target)
 				}
-				if target == "ios" && runtime.GOOS != "darwin" {
-					return fmt.Errorf("iOS builds need macOS with Xcode")
-				}
+			}
+
+			switch target {
+			case "android":
+				printAndroidRunGuide(root, m)
+				return nil
+			case "ios":
+				printIOSRunGuide(root, m)
+				return nil
 			}
 
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -51,21 +53,12 @@ func runCmd() *cobra.Command {
 				serverDone <- runCtx(ctx, server, "mix", "phx.server")
 			}()
 
-			var stepErr error
-			switch target {
-			case "web":
-				stepErr = runWeb(ctx, root)
-			case "android":
-				stepErr = runAndroid(ctx, root, m)
-			case "ios":
-				stepErr = runIOS(ctx, root, m)
-			}
-
-			// A failed client step (not just Ctrl+C): stop Phoenix, wait for it, report.
-			if stepErr != nil && ctx.Err() == nil {
-				stop()
-				<-serverDone
-				return stepErr
+			if target == "web" {
+				if stepErr := runWeb(ctx, root, m); stepErr != nil && ctx.Err() == nil {
+					stop()
+					<-serverDone
+					return stepErr
+				}
 			}
 
 			err = <-serverDone // keep serving until Phoenix exits or Ctrl+C
@@ -81,8 +74,8 @@ func runCmd() *cobra.Command {
 	}
 }
 
-func runWeb(ctx context.Context, root string) error {
-	dir := clientDir(root, "web")
+func runWeb(ctx context.Context, root string, m *Manifest) error {
+	dir := m.clientDir(root, "web")
 	if !dirExists(filepath.Join(dir, "node_modules")) {
 		fmt.Println("[web] node_modules missing - npm install ...")
 		if err := runCtx(ctx, dir, "npm", "install"); err != nil {
@@ -97,85 +90,39 @@ func runWeb(ctx context.Context, root string) error {
 	return nil
 }
 
-func runAndroid(ctx context.Context, root string, m *Manifest) error {
-	dir := clientDir(root, "android")
-	name := "gradlew"
-	if runtime.GOOS == "windows" {
-		name = "gradlew.bat"
-	}
-	gradle := filepath.Join(dir, name) // absolute path: Go refuses to run a bare ./gradlew
-	if !fileExists(gradle) {
-		if !hasCmd("gradle") {
-			return fmt.Errorf("no Gradle wrapper in %s and no `gradle` on PATH - open the folder once in Android Studio", dir)
-		}
-		gradle = "gradle"
-	}
-	fmt.Println("[android] building + installing the debug app (needs a device or emulator) ...")
-	if err := runCtx(ctx, dir, gradle, "installDebug"); err != nil {
-		return fmt.Errorf("gradle installDebug failed: %w", err)
-	}
-	pkg := m.Clients["android"].Package
-	if pkg == "" {
-		pkg = oldAndroidPkg
-	}
-	fmt.Printf("[android] launching %s/.MainActivity\n", pkg)
-	if err := runCtx(ctx, dir, "adb", "shell", "am", "start", "-n", pkg+"/.MainActivity"); err != nil {
-		return fmt.Errorf("adb launch failed: %w", err)
-	}
-	fmt.Println("[android] in the app enter:  http://10.0.2.2:4000/   (emulator -> your computer)")
-	return nil
+func printAndroidRunGuide(root string, m *Manifest) {
+	fmt.Printf(`The Flare CLI does not launch Android apps directly (every machine's Android setup is different).
+Open the client folder in Android Studio and run it there:
+
+  1. Start the Phoenix server (in its own terminal):
+       cd "%s"
+       mix phx.server
+
+  2. Open this folder in Android Studio, wait for Gradle sync, then press Run:
+       %s
+
+  3. In the app, enter the server URL:
+       http://10.0.2.2:4000/             (Android emulator)
+       http://<your-computer-ip>:4000/   (real phone on the same Wi-Fi)
+`, m.serverDir(root), m.clientDir(root, "android"))
 }
 
-func simulatorBooted() bool {
-	return strings.Contains(output("", "xcrun", "simctl", "list", "devices", "booted"), "(Booted)")
-}
+func printIOSRunGuide(root string, m *Manifest) {
+	fmt.Printf(`The Flare CLI does not launch iOS apps directly (needs macOS + Xcode).
+Run it manually:
 
-func runIOS(ctx context.Context, root string, m *Manifest) error {
-	dir := clientDir(root, "ios")
-	if !hasCmd("xcodegen") {
-		return fmt.Errorf("xcodegen not found: brew install xcodegen")
-	}
-	fmt.Println("[ios] xcodegen generate ...")
-	if err := runCtx(ctx, dir, "xcodegen", "generate"); err != nil {
-		return err
-	}
-	fmt.Println("[ios] building for the iOS Simulator ...")
-	if err := runCtx(ctx, dir, "xcodebuild",
-		"-project", "FlareApp.xcodeproj", "-scheme", "FlareApp",
-		"-sdk", "iphonesimulator", "-destination", "generic/platform=iOS Simulator",
-		"-derivedDataPath", "build", "build"); err != nil {
-		return fmt.Errorf("xcodebuild failed: %w", err)
-	}
+  1. Start the Phoenix server (in its own terminal):
+       cd "%s"
+       mix phx.server
 
-	if !simulatorBooted() {
-		fmt.Println("[ios] no booted simulator - opening Simulator.app ...")
-		_ = output("", "open", "-a", "Simulator")
-		deadline := time.Now().Add(90 * time.Second)
-		for !simulatorBooted() {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if time.Now().After(deadline) {
-				return errors.New("timed out waiting for the iOS Simulator to boot")
-			}
-			time.Sleep(2 * time.Second)
-		}
-	}
+  2. Generate and open the Xcode project:
+       cd "%s"
+       xcodegen generate
+       open FlareApp.xcodeproj
+     Pick a simulator or device in Xcode and press Run.
 
-	app := filepath.Join(dir, "build", "Build", "Products", "Debug-iphonesimulator", "FlareApp.app")
-	fmt.Println("[ios] installing ...")
-	if err := runCtx(ctx, dir, "xcrun", "simctl", "install", "booted", app); err != nil {
-		return err
-	}
-	prefix := m.Clients["ios"].Bundle
-	if prefix == "" {
-		prefix = "dev.flareframework"
-	}
-	bundleID := prefix + ".FlareApp" // XcodeGen default: <bundleIdPrefix>.<targetName>
-	fmt.Printf("[ios] launching %s\n", bundleID)
-	if err := runCtx(ctx, dir, "xcrun", "simctl", "launch", "booted", bundleID); err != nil {
-		return err
-	}
-	fmt.Println("[ios] in the app enter:  http://localhost:4000/")
-	return nil
+  3. In the app, enter the server URL:
+       http://localhost:4000/            (iOS Simulator)
+       http://<your-computer-ip>:4000/   (real device on the same Wi-Fi)
+`, m.serverDir(root), m.clientDir(root, "ios"))
 }

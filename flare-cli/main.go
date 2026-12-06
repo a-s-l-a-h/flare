@@ -1,12 +1,14 @@
-// Command flare: create, extend, run and upgrade Flare projects.
+// Command flare: create Flare workspaces, add clients, check tools, run server / web client.
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -15,7 +17,13 @@ import (
 )
 
 // Overwritten at release time by GoReleaser (-ldflags -X main.cliVersion=...).
-var cliVersion = "0.5.0-dev"
+var cliVersion = "0.0.135-dev"
+
+// --workspace <path>: lets the portable binary work on a workspace from any folder.
+var workspaceFlag string
+
+// One shared reader: creating a new bufio.Reader per prompt can lose buffered input.
+var stdin = bufio.NewReader(os.Stdin)
 
 func main() {
 	root := &cobra.Command{
@@ -24,7 +32,9 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(versionCmd(), doctorCmd(), releasesCmd(), createCmd(), addCmd(), upgradeCmd(), clientCmd(), runCmd())
+	root.PersistentFlags().StringVar(&workspaceFlag, "workspace", "",
+		"path of an existing Flare workspace (default: search upward from the current folder)")
+	root.AddCommand(versionCmd(), doctorCmd(), releasesCmd(), createCmd(), addCmd(), runCmd())
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
@@ -49,6 +59,40 @@ func dirExists(p string) bool {
 func hasCmd(name string) bool {
 	_, err := exec.LookPath(name)
 	return err == nil
+}
+
+// isInteractive is true when stdin is a real terminal (so prompts make sense).
+func isInteractive() bool {
+	st, err := os.Stdin.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
+// ask prints a prompt and returns the typed line (or def when Enter / EOF).
+func ask(prompt, def string) string {
+	if def != "" {
+		fmt.Printf("%s [%s]: ", prompt, def)
+	} else {
+		fmt.Printf("%s: ", prompt)
+	}
+	line, _ := stdin.ReadString('\n')
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return def
+	}
+	return line
+}
+
+// expandPath turns "~/x", relative or quoted paths into an absolute path.
+func expandPath(p string) (string, error) {
+	p = strings.TrimSpace(strings.Trim(strings.TrimSpace(p), `"'`))
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		p = filepath.Join(home, p[1:])
+	}
+	return filepath.Abs(p)
 }
 
 // run executes a command, streaming output and passing stdin through.
@@ -102,9 +146,9 @@ func doctorCmd() *cobra.Command {
 		Short: "Check that the tools Flare needs are installed",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var needWeb, needAndroid, needIOS bool
+			var needWeb, needIOS bool
 			if _, m, err := loadManifest(); err == nil {
-				needWeb, needAndroid, needIOS = m.has("web"), m.has("android"), m.has("ios")
+				needWeb, needIOS = m.has("web"), m.has("ios")
 				fmt.Printf("Project: %s (Flare %s)\n\n", m.AppName, m.FlareVersion)
 			}
 
@@ -146,13 +190,16 @@ func doctorCmd() *cobra.Command {
 			tool("mix", true, "mix", "--version")
 			tool("node (web)", needWeb, "node", "--version")
 			tool("npm (web)", needWeb, "npm", "--version")
-			tool("java (android)", needAndroid, "java", "-version")
+
+			// Android is built from Android Studio (its own JDK/SDK), so these are hints only.
+			tool("java (android, optional)", false, "java", "-version")
 			home := os.Getenv("ANDROID_HOME")
 			if home == "" {
 				home = os.Getenv("ANDROID_SDK_ROOT")
 			}
-			report("ANDROID_HOME (android)", needAndroid, home != "" && dirExists(home), home)
-			tool("adb (android)", needAndroid, "adb", "--version")
+			report("ANDROID_HOME (optional)", false, home != "" && dirExists(home), home)
+			tool("adb (android, optional)", false, "adb", "--version")
+
 			if runtime.GOOS == "darwin" {
 				tool("xcodebuild (ios)", needIOS, "xcodebuild", "-version")
 				tool("xcodegen (ios)", needIOS, "xcodegen", "--version")

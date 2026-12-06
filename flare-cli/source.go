@@ -28,6 +28,7 @@ const manifestFile = "flare.yaml"
 // Client records one added client (web / android / ios).
 type Client struct {
 	Version string `yaml:"version"`
+	Dir     string `yaml:"dir,omitempty"`              // relative to the workspace root, or absolute
 	Package string `yaml:"package,omitempty"`          // android applicationId
 	Bundle  string `yaml:"bundle_id_prefix,omitempty"` // ios bundleIdPrefix
 }
@@ -46,7 +47,28 @@ func (m *Manifest) has(target string) bool { return m.Clients[target] != nil }
 
 // Workspace layout: <root>/flare.yaml, <root>/<app>/ (Phoenix), <root>/flare-<t>-client/
 func (m *Manifest) serverDir(root string) string { return filepath.Join(root, m.AppName) }
-func clientDir(root, target string) string       { return filepath.Join(root, "flare-"+target+"-client") }
+
+// clientDir resolves the folder recorded in flare.yaml (older workspaces fall back to flare-<t>-client).
+func (m *Manifest) clientDir(root, target string) string {
+	if c := m.Clients[target]; c != nil && c.Dir != "" {
+		if filepath.IsAbs(c.Dir) {
+			return c.Dir
+		}
+		return filepath.Join(root, filepath.FromSlash(c.Dir))
+	}
+	return filepath.Join(root, "flare-"+target+"-client")
+}
+
+var reFolder = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+// <app>-flare-<target>-client-<version>
+func clientFolderName(appName, target, version string) string {
+	v := reFolder.ReplaceAllString(strings.TrimSpace(version), "-")
+	if v == "" {
+		v = "local"
+	}
+	return fmt.Sprintf("%s-flare-%s-client-%s", appName, target, v)
+}
 
 func saveManifest(root string, m *Manifest) error {
 	b, err := yaml.Marshal(m)
@@ -61,6 +83,9 @@ func saveManifest(root string, m *Manifest) error {
 // Returns the WORKSPACE root (the folder that contains flare.yaml).
 func loadManifest() (string, *Manifest, error) {
 	dir, err := os.Getwd()
+	if workspaceFlag != "" {
+		dir, err = expandPath(workspaceFlag)
+	}
 	if err != nil {
 		return "", nil, err
 	}

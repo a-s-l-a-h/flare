@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -169,30 +170,11 @@ func mixDepLine(repo, tag, localPath string) string {
 	return fmt.Sprintf(`{:flare, github: %q, sparse: "flare", tag: %q}`, repo, tag)
 }
 
-func updateMixDep(serverDir, line string) error {
-	p := filepath.Join(serverDir, "mix.exs")
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return err
-	}
-	loc := mixDepRe.FindIndex(data)
-	if loc == nil {
-		return fmt.Errorf("no {:flare, ...} dependency found in %s", p)
-	}
-	out := append(append(append([]byte{}, data[:loc[0]]...), line...), data[loc[1]:]...)
-	return os.WriteFile(p, out, 0o644)
-}
-
 // ------------------------------------------------------ Phoenix app generation --
 
 // processPhoenixApp copies flare_app_template/ into dst while renaming
 // FlareAppTemplate/flare_app_template (names + contents) and rewriting the
 // {:flare, ...} dependency in mix.exs.
-//
-// No "../" rewriting is needed: <workspace>/<app>/lib/<app>/http/... sits at the
-// same depth as flare_app_template/lib/flare_app_template/http/... in the
-// monorepo, so "../../../../flare-web-client/dist" already points at
-// <workspace>/flare-web-client/dist.
 func processPhoenixApp(src, dst, snake, pascal, depLine string) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -255,6 +237,40 @@ const webGitignore = "node_modules/\ndist/\n.DS_Store\n"
 
 const androidGitignore = ".gradle/\nlocal.properties\nbuild/\n.idea/\n*.iml\n.DS_Store\n"
 
+// -------------------------------------------------------- release selector --
+
+// chooseReleaseTag shows up to the latest 5 tags; Enter = latest.
+func chooseReleaseTag(repo string) (string, error) {
+	if repo == "" {
+		repo = defaultRepo
+	}
+	tags, err := listTags(repo)
+	if err != nil {
+		return "", fmt.Errorf("listing releases for github.com/%s: %w", repo, err)
+	}
+	if len(tags) == 0 {
+		return "", fmt.Errorf("no tags found on github.com/%s - pass --version <tag>", repo)
+	}
+
+	limit := min(5, len(tags))
+	fmt.Printf("\nLatest Flare releases on github.com/%s:\n", repo)
+	for i := 0; i < limit; i++ {
+		if i == 0 {
+			fmt.Printf("  %d) %s (latest, default)\n", i+1, tags[i])
+		} else {
+			fmt.Printf("  %d) %s\n", i+1, tags[i])
+		}
+	}
+	choice := ask(fmt.Sprintf("Choose release [1-%d or tag name]", limit), tags[0])
+	if idx, convErr := strconv.Atoi(choice); convErr == nil {
+		if idx < 1 || idx > limit {
+			return "", fmt.Errorf("invalid selection %d (expected 1-%d)", idx, limit)
+		}
+		return tags[idx-1], nil
+	}
+	return normalizeTag(choice), nil
+}
+
 // ------------------------------------------------------------------ create --
 
 func prepareDest(dest string, force bool) error {
@@ -278,27 +294,52 @@ func prepareDest(dest string, force bool) error {
 }
 
 func createCmd() *cobra.Command {
-	var from, version, repo string
+	var from, version, repo, location string
 	var noGit, force bool
 
 	cmd := &cobra.Command{
-		Use:   "create <project_name>",
+		Use:   "create [project_name]",
 		Short: "Create a new Flare workspace (Phoenix server only; add clients with `flare add`)",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			snake, err := snakeCase(args[0])
+			interactive := isInteractive()
+
+			name := ""
+			if len(args) == 1 {
+				name = args[0]
+			} else if interactive {
+				name = ask("Project name", "")
+			}
+			if strings.TrimSpace(name) == "" {
+				return fmt.Errorf("project name is required: flare create <project_name>")
+			}
+			snake, err := snakeCase(name)
 			if err != nil {
 				return err
 			}
 			pascal := pascalCase(snake)
-			if snake != args[0] {
+			if snake != name {
 				step("using %q as the app name (Elixir-safe)", snake)
 			}
-			cwd, err := os.Getwd()
+
+			if location == "" {
+				cwd, err := os.Getwd()
+				if err != nil {
+					return err
+				}
+				location = cwd
+				if interactive {
+					location = ask("Project location (parent folder)", cwd)
+				}
+			}
+			parent, err := expandPath(location)
 			if err != nil {
 				return err
 			}
-			workspace := filepath.Join(cwd, snake)
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
+			workspace := filepath.Join(parent, snake)
 			server := filepath.Join(workspace, snake)
 			if err := prepareDest(workspace, force); err != nil {
 				return err
@@ -310,6 +351,13 @@ func createCmd() *cobra.Command {
 			if from == "" {
 				from = os.Getenv("FLARE_REPO")
 			}
+			if from == "" && version == "" {
+				chosen, err := chooseReleaseTag(repo)
+				if err != nil {
+					return err
+				}
+				version = chosen
+			}
 			src, err := resolveSource(from, repo, version, frameworkNeed)
 			if err != nil {
 				return err
@@ -320,11 +368,11 @@ func createCmd() *cobra.Command {
 				depLine = mixDepLine("", "", filepath.Join(src.Root, "flare"))
 			}
 
-			fmt.Printf("Creating Flare workspace %q (modules %s.*, Flare %s)\n", snake, pascal, src.Version)
+			fmt.Printf("Creating Flare workspace %q in %s (modules %s.*, Flare %s)\n", snake, workspace, pascal, src.Version)
 			if err := os.MkdirAll(server, 0o755); err != nil {
 				return err
 			}
-			step("generating Phoenix app in %s/%s/ ...", snake, snake)
+			step("generating Phoenix app in %s ...", server)
 			if err := processPhoenixApp(filepath.Join(src.Root, "flare_app_template"), server, snake, pascal, depLine); err != nil {
 				return fmt.Errorf("generating Phoenix app: %w", err)
 			}
@@ -346,15 +394,34 @@ func createCmd() *cobra.Command {
 				gitInit(server, "Initial Flare server")
 			}
 
-			fmt.Printf("\nDone. Next steps:\n  cd %s\n  cd %s\n  mix deps.get\n  mix ecto.create\n  mix ecto.migrate\n  cd ..\n  flare add web\n  flare add android --package com.example.%s\n  flare add ios --bundle-id com.example.%s\n  flare run web\n",
-				snake, snake, snake, strings.ReplaceAll(snake, "_", "-"))
+			fmt.Printf(`
+Done! Next steps:
+
+  1. Set up and start the Phoenix server:
+       cd "%s"
+       mix deps.get
+       mix ecto.create
+       mix ecto.migrate
+       mix phx.server
+
+  2. Add clients (run from the workspace folder, or add --workspace "%s"):
+       cd "%s"
+       flare add web
+       flare add android --package com.example.%s
+       flare add ios --bundle-id com.example.%s
+
+  3. Run:
+       flare run web        # builds the web client + starts Phoenix
+       (Android / iOS: open the client folder in Android Studio / Xcode - see `+"`flare run android|ios`"+`)
+`, server, workspace, workspace, snake, strings.ReplaceAll(snake, "_", "-"))
 			return nil
 		},
 	}
 	f := cmd.Flags()
 	f.StringVar(&from, "from", "", "LOCAL Flare checkout (dev mode, path dependency). Also read from $FLARE_REPO")
-	f.StringVar(&version, "version", "", "Flare server tag to use (default: latest), e.g. v0.5.0")
+	f.StringVar(&version, "version", "", "Flare server tag to use (skips the release prompt), e.g. v0.5.0")
 	f.StringVar(&repo, "repo", "", "GitHub owner/name (default "+defaultRepo+")")
+	f.StringVar(&location, "path", "", "parent folder where the project folder is created (default: ask / current folder)")
 	f.BoolVar(&noGit, "no-git", false, "do not git init")
 	f.BoolVar(&force, "force", false, "replace an existing Flare workspace folder")
 	return cmd
@@ -362,7 +429,6 @@ func createCmd() *cobra.Command {
 
 // ------------------------------------------------------------- client source --
 
-// localFrom returns the local checkout to use ("" = download from GitHub).
 func localFrom(m *Manifest, flagValue string) (string, error) {
 	if flagValue == "" && m.DevMode {
 		flagValue = os.Getenv("FLARE_REPO")
@@ -373,7 +439,6 @@ func localFrom(m *Manifest, flagValue string) (string, error) {
 	return flagValue, nil
 }
 
-// All clients come from the same tag as the framework.
 func resolveClient(m *Manifest, target, from, want string) (*Source, string, error) {
 	need := clientNeed(target)
 	if from != "" {
@@ -404,8 +469,8 @@ func validTarget(t string) error {
 // --------------------------------------------------------------------- add --
 
 func addCmd() *cobra.Command {
-	var from, pkg, bundle, clientVersion string
-	var skipSetup, noGit bool
+	var from, pkg, bundle, clientVersion, location string
+	var choose, skipSetup, noGit bool
 
 	cmd := &cobra.Command{
 		Use:       "add <web|android|ios>",
@@ -423,10 +488,6 @@ func addCmd() *cobra.Command {
 			}
 			if m.has(target) {
 				return fmt.Errorf("the %s client is already added", target)
-			}
-			dst := clientDir(root, target)
-			if dirExists(dst) {
-				return fmt.Errorf("%s already exists", dst)
 			}
 
 			switch target {
@@ -446,23 +507,62 @@ func addCmd() *cobra.Command {
 				}
 			}
 
+			// Where the client folder goes (default: inside the workspace).
+			baseDir := root
+			if location == "" && isInteractive() {
+				location = ask("Client location (parent folder)", root)
+			}
+			if location != "" {
+				baseDir, err = expandPath(location)
+				if err != nil {
+					return err
+				}
+				if err := os.MkdirAll(baseDir, 0o755); err != nil {
+					return err
+				}
+			}
+
 			local, err := localFrom(m, from)
 			if err != nil {
 				return err
+			}
+			if local == "" && choose && clientVersion == "" {
+				chosen, err := chooseReleaseTag(m.SourceRepo)
+				if err != nil {
+					return err
+				}
+				clientVersion = chosen
 			}
 			src, ver, err := resolveClient(m, target, local, clientVersion)
 			if err != nil {
 				return err
 			}
 
-			fmt.Printf("Adding %s client %s (flare-%s-client/)...\n", target, ver, target)
+			dirName := clientFolderName(m.AppName, target, ver)
+			dst := filepath.Join(baseDir, dirName)
+			if dirExists(dst) {
+				return fmt.Errorf("%s already exists", dst)
+			}
+
+			fmt.Printf("Adding %s client %s -> %s\n", target, ver, dst)
 			if err := copyDir(filepath.Join(src.Root, "flare-"+target+"-client"), dst); err != nil {
 				return fmt.Errorf("copying client: %w", err)
 			}
 
-			c := &Client{Version: ver}
+			// Recorded in flare.yaml: relative to the workspace if inside it, else absolute.
+			storedDir := dst
+			if rel, err := filepath.Rel(root, dst); err == nil && !strings.HasPrefix(rel, "..") {
+				storedDir = filepath.ToSlash(rel)
+			}
+			c := &Client{Version: ver, Dir: storedDir}
+			server := m.serverDir(root)
+
 			switch target {
 			case "web":
+				if err := configureWeb(server, filepath.Join(dst, "dist")); err != nil {
+					warn("could not point Phoenix at the web client automatically: %v", err)
+					warn("edit endpoint.ex and page_controller.ex manually: the path must end at %s", filepath.Join(dst, "dist"))
+				}
 				_ = writeIfMissing(filepath.Join(dst, ".gitignore"), webGitignore)
 				if !skipSetup {
 					step("npm install && npm run build ...")
@@ -505,13 +605,50 @@ func addCmd() *cobra.Command {
 			if !noGit {
 				gitInit(dst, "Initial "+target+" client "+ver)
 			}
-			fmt.Printf("%s client added. Start it with: flare run %s\n", target, target)
+
+			switch target {
+			case "web":
+				fmt.Printf(`
+web client added: %s
+
+Phoenix serves the built files from:
+  %s
+(Prefer to build somewhere else? Copy your finished dist/ contents into that folder.
+ Phoenix reads files on every request, so no restart is needed.)
+
+Run it:
+  flare run web
+Or manually:
+  cd "%s" && npm install && npm run build
+  cd "%s" && mix phx.server
+`, dst, filepath.Join(dst, "dist"), dst, server)
+			case "android":
+				fmt.Printf(`
+android client added: %s   (package %s)
+
+To run it:
+  1. Start the server:  cd "%s" && mix phx.server
+  2. Open the folder above in Android Studio, wait for Gradle sync, press Run.
+  3. In the app enter:  http://10.0.2.2:4000/   (emulator)
+`, dst, pkg, server)
+			case "ios":
+				fmt.Printf(`
+ios client added: %s   (bundle id %s.FlareApp)
+
+To run it (macOS + Xcode):
+  1. Start the server:  cd "%s" && mix phx.server
+  2. cd "%s" && xcodegen generate && open FlareApp.xcodeproj
+  3. Pick a simulator, press Run, and enter:  http://localhost:4000/
+`, dst, bundle, server, dst)
+			}
 			return nil
 		},
 	}
 	f := cmd.Flags()
 	f.StringVar(&from, "from", "", "local Flare checkout (dev-mode workspaces; also $FLARE_REPO)")
 	f.StringVar(&clientVersion, "client-version", "", "tag to take the client from (default: your workspace's Flare version)")
+	f.BoolVar(&choose, "choose", false, "pick the client tag from the latest 5 releases")
+	f.StringVar(&location, "path", "", "parent folder for the client folder (default: ask / workspace folder)")
 	f.StringVar(&pkg, "package", "", "Android applicationId, e.g. com.myshop.app")
 	f.StringVar(&bundle, "bundle-id", "", "iOS bundleIdPrefix, e.g. com.myshop")
 	f.BoolVar(&skipSetup, "skip-setup", false, "skip npm install / xcodegen")
@@ -519,11 +656,55 @@ func addCmd() *cobra.Command {
 	return cmd
 }
 
+// ---------------------------------------------------------- client config --
+
+// Matches the template's  "../../../../flare-web-client/dist"  (any number of ../).
+var webDistRe = regexp.MustCompile(`"(?:\.\./)+flare-web-client/dist"`)
+
+// configureWeb points Phoenix (endpoint.ex + page_controller.ex) at <distDir>.
+// The path is written relative to each file (or absolute if that is impossible,
+// e.g. another drive on Windows). Elixir's Path.expand/2 handles both.
+func configureWeb(serverDir, distDir string) error {
+	appName := filepath.Base(serverDir)
+	files := []string{
+		filepath.Join(serverDir, "lib", appName, "http", "endpoint.ex"),
+		filepath.Join(serverDir, "lib", appName, "http", "controllers", "page_controller.ex"),
+	}
+	for _, p := range files {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if !webDistRe.Match(data) {
+			return fmt.Errorf("%s has no flare-web-client/dist path to rewrite", p)
+		}
+		target := distDir
+		if rel, err := filepath.Rel(filepath.Dir(p), distDir); err == nil {
+			target = rel
+		}
+		quoted := `"` + filepath.ToSlash(target) + `"`
+		updated := webDistRe.ReplaceAllLiteral(data, []byte(quoted))
+		if err := os.WriteFile(p, updated, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 const oldAndroidPkg = "com.example.flare_android_client"
 
-// configureAndroid renames the package ONLY inside app/ (the user-owned module).
-// flareclient/ stays byte-identical to the release so client upgrades do not conflict.
+// configureAndroid renames the package ONLY inside app/ (the user-owned module)
+// and sets rootProject.name. flareclient/ stays byte-identical to the release.
 func configureAndroid(androidDir, newPkg, appName string) error {
+	settingsPath := filepath.Join(androidDir, "settings.gradle")
+	if data, err := os.ReadFile(settingsPath); err == nil {
+		s := strings.ReplaceAll(string(data),
+			`rootProject.name = "flare-android-client"`, fmt.Sprintf(`rootProject.name = %q`, appName))
+		if err := os.WriteFile(settingsPath, []byte(s), 0o644); err != nil {
+			return err
+		}
+	}
+
 	appDir := filepath.Join(androidDir, "app")
 	err := filepath.WalkDir(appDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
