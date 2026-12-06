@@ -90,4 +90,73 @@ class MainViewController: UIViewController {
             present(loginVC, animated: true)
         }
     }
+
+    /*
+    ── OPTIONAL: Force-update gate (OFF). To enable: ─────────────────────────────
+    1) Enable GET /app/version on the server (http_router.ex).
+    2) Delete the opening and closing comment markers around the code below.
+    3) In onConnectClicked(), replace the whole
+       "if let storedToken = ... { ... } else { ... }" part with:
+           checkAppVersionAndProceed(baseHttpUrl: baseHttpUrl, wsUrl: wsUrl,
+                                     entryScreen: entryScreen, entryParams: entryParams)
+    NOTE: only app versions that contain this check can be forced to update.
+
+    private func checkAppVersionAndProceed(baseHttpUrl: String, wsUrl: String,
+                                           entryScreen: String, entryParams: [String: Any]?) {
+        guard let url = URL(string: "\(baseHttpUrl)/app/version") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, response, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    self.showVersionCheckRetry(baseHttpUrl: baseHttpUrl, wsUrl: wsUrl,
+                                               entryScreen: entryScreen, entryParams: entryParams)
+                    return
+                }
+                let minBuild = json["ios_min_build"] as? Int ?? 0
+                let current = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
+                if current < minBuild {
+                    let msg = json["message"] as? String ?? "Please update the app to continue."
+                    let storeUrl = (json["ios_update_url"] as? String).flatMap(URL.init)
+                    let alert = UIAlertController(title: "Update Required", message: msg, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "Update Now", style: .default) { [weak self] _ in
+                        if let storeUrl = storeUrl { UIApplication.shared.open(storeUrl) }
+                        // Re-show so the alert cannot be dismissed (the user cannot bypass the update).
+                        self?.present(alert, animated: true)
+                    })
+                    self.present(alert, animated: true)
+                } else {
+                    self.proceed(baseHttpUrl: baseHttpUrl, wsUrl: wsUrl, entryScreen: entryScreen, entryParams: entryParams)
+                }
+            }
+        }.resume()
+    }
+
+    private func proceed(baseHttpUrl: String, wsUrl: String, entryScreen: String, entryParams: [String: Any]?) {
+        if let storedToken = UserDefaults.standard.string(forKey: "flare_auth_token") {
+            FlareClientViewController.launch(from: self, wsUrl: wsUrl, entryScreen: entryScreen, token: storedToken, entryParams: entryParams)
+        } else {
+            let loginVC = LoginViewController()
+            loginVC.baseHttpUrl = baseHttpUrl
+            loginVC.wsUrl = wsUrl
+            loginVC.entryScreen = entryScreen
+            loginVC.entryParams = entryParams
+            loginVC.modalPresentationStyle = .fullScreen
+            present(loginVC, animated: true)
+        }
+    }
+
+    private func showVersionCheckRetry(baseHttpUrl: String, wsUrl: String,
+                                       entryScreen: String, entryParams: [String: Any]?) {
+        let alert = UIAlertController(title: "Connection problem",
+                                      message: "Could not check for updates. Check your connection and try again.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Retry", style: .default) { [weak self] _ in
+            self?.checkAppVersionAndProceed(baseHttpUrl: baseHttpUrl, wsUrl: wsUrl,
+                                            entryScreen: entryScreen, entryParams: entryParams)
+        })
+        present(alert, animated: true)
+    }
+    */
 }

@@ -141,4 +141,96 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "Invalid URL format", Toast.LENGTH_SHORT).show();
         }
     }
+
+    /*
+    ── OPTIONAL: Force-update gate (OFF). To enable: ─────────────────────────────
+    1) Enable GET /app/version on the server (http_router.ex).
+    2) Delete the opening and closing comment markers around the code below.
+    3) In onConnectClicked(), replace the whole "Check for existing token ... else { ... }"
+       part with:
+           checkAppVersionAndProceed(baseHttpUrl, wsUrl, entryScreen, entryParamsJson);
+    (Optional: Google Play in-app updates, implementation 'com.google.android.play:app-update:2.1.0',
+     can be tried with AppUpdateType.IMMEDIATE before showForceUpdateDialog().)
+    NOTE: only app versions that contain this check can be forced to update.
+
+    private final okhttp3.OkHttpClient versionHttp = new okhttp3.OkHttpClient();
+
+    private long installedVersionCode() {
+        try {
+            android.content.pm.PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
+                    ? p.getLongVersionCode() : p.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private void checkAppVersionAndProceed(final String baseHttpUrl, final String wsUrl,
+                                           final String entryScreen, final String entryParamsJson) {
+        okhttp3.Request req = new okhttp3.Request.Builder().url(baseHttpUrl + "/app/version").get().build();
+        versionHttp.newCall(req).enqueue(new okhttp3.Callback() {
+            @Override public void onFailure(okhttp3.Call call, java.io.IOException e) {
+                runOnUiThread(() -> showVersionCheckRetry(baseHttpUrl, wsUrl, entryScreen, entryParamsJson));
+            }
+            @Override public void onResponse(okhttp3.Call call, okhttp3.Response response) throws java.io.IOException {
+                final boolean ok = response.isSuccessful();
+                final String body = response.body() != null ? response.body().string() : "";
+                runOnUiThread(() -> {
+                    if (!ok) { showVersionCheckRetry(baseHttpUrl, wsUrl, entryScreen, entryParamsJson); return; }
+                    try {
+                        JSONObject json = new JSONObject(body);
+                        long min = json.optLong("android_min_version_code", 0);
+                        if (installedVersionCode() < min) {
+                            showForceUpdateDialog(
+                                    json.optString("message", "Please update the app to continue."),
+                                    json.optString("android_update_url", ""));
+                        } else {
+                            launchNextActivity(baseHttpUrl, wsUrl, entryScreen, entryParamsJson);
+                        }
+                    } catch (Exception e) {
+                        showVersionCheckRetry(baseHttpUrl, wsUrl, entryScreen, entryParamsJson);
+                    }
+                });
+            }
+        });
+    }
+
+    private void launchNextActivity(String baseHttpUrl, String wsUrl, String entryScreen, String entryParamsJson) {
+        String storedToken = getSharedPreferences(PREF_FILE, MODE_PRIVATE).getString("flare_auth_token", null);
+        if (storedToken != null) {
+            FlareClientActivity.launch(this, wsUrl, entryScreen, null, entryParamsJson);
+        } else {
+            Intent intent = new Intent(this, LoginActivity.class);
+            intent.putExtra("base_http_url", baseHttpUrl);
+            intent.putExtra("ws_url", wsUrl);
+            intent.putExtra("entry_screen", entryScreen);
+            intent.putExtra("entry_params", entryParamsJson);
+            startActivity(intent);
+        }
+    }
+
+    private void showForceUpdateDialog(String message, final String updateUrl) {
+        final androidx.appcompat.app.AlertDialog d = new androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Update Required")
+                .setMessage(message)
+                .setCancelable(false)
+                .setPositiveButton("Update Now", null)
+                .create();
+        d.show();
+        // Override the click so the dialog never closes (the user cannot bypass the update).
+        d.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (!TextUtils.isEmpty(updateUrl)) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl)));
+        });
+    }
+
+    private void showVersionCheckRetry(final String baseHttpUrl, final String wsUrl,
+                                       final String entryScreen, final String entryParamsJson) {
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Connection problem")
+                .setMessage("Could not check for updates. Check your connection and try again.")
+                .setCancelable(false)
+                .setPositiveButton("Retry", (dd, w) -> checkAppVersionAndProceed(baseHttpUrl, wsUrl, entryScreen, entryParamsJson))
+                .show();
+    }
+    */
 }
