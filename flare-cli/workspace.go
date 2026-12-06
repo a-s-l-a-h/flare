@@ -101,22 +101,7 @@ func writeIfMissing(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o644)
 }
 
-// gitInit makes `dir` its own repo + first commit, unless it is already
-// inside some git repo (e.g. you chose a monorepo).
-func gitInit(dir, message string) {
-	if !hasCmd("git") {
-		return
-	}
-	if output(dir, "git", "rev-parse", "--is-inside-work-tree") == "true" {
-		return
-	}
-	step("git init in %s ...", filepath.Base(dir))
-	_ = output(dir, "git", "init")
-	_ = output(dir, "git", "add", "-A")
-	if out := output(dir, "git", "commit", "-m", message); !strings.Contains(out, message) {
-		warn("first commit in %s skipped (set git user.name / user.email, then commit yourself)", filepath.Base(dir))
-	}
-}
+
 
 // ------------------------------------------------------------------- names --
 
@@ -295,7 +280,7 @@ func prepareDest(dest string, force bool) error {
 
 func createCmd() *cobra.Command {
 	var from, version, repo, location string
-	var noGit, force bool
+	var force bool
 
 	cmd := &cobra.Command{
 		Use:   "create [project_name]",
@@ -390,9 +375,6 @@ func createCmd() *cobra.Command {
 				return err
 			}
 
-			if !noGit {
-				gitInit(server, "Initial Flare server")
-			}
 
 			fmt.Printf(`
 Done! Next steps:
@@ -422,7 +404,6 @@ Done! Next steps:
 	f.StringVar(&version, "version", "", "Flare server tag to use (skips the release prompt), e.g. v0.5.0")
 	f.StringVar(&repo, "repo", "", "GitHub owner/name (default "+defaultRepo+")")
 	f.StringVar(&location, "path", "", "parent folder where the project folder is created (default: ask / current folder)")
-	f.BoolVar(&noGit, "no-git", false, "do not git init")
 	f.BoolVar(&force, "force", false, "replace an existing Flare workspace folder")
 	return cmd
 }
@@ -470,7 +451,7 @@ func validTarget(t string) error {
 
 func addCmd() *cobra.Command {
 	var from, pkg, bundle, clientVersion, location string
-	var choose, skipSetup, noGit bool
+	var choose, skipSetup bool
 
 	cmd := &cobra.Command{
 		Use:       "add <web|android|ios>",
@@ -602,9 +583,7 @@ func addCmd() *cobra.Command {
 			if err := saveManifest(root, m); err != nil {
 				return err
 			}
-			if !noGit {
-				gitInit(dst, "Initial "+target+" client "+ver)
-			}
+
 
 			switch target {
 			case "web":
@@ -652,7 +631,6 @@ To run it (macOS + Xcode):
 	f.StringVar(&pkg, "package", "", "Android applicationId, e.g. com.myshop.app")
 	f.StringVar(&bundle, "bundle-id", "", "iOS bundleIdPrefix, e.g. com.myshop")
 	f.BoolVar(&skipSetup, "skip-setup", false, "skip npm install / xcodegen")
-	f.BoolVar(&noGit, "no-git", false, "do not git init the client folder")
 	return cmd
 }
 
