@@ -1,13 +1,35 @@
 import UIKit
 import FlareClient
 
+/// Login / Register / Guest screen AND the place where the server URL is chosen.
+///
+/// NAVIGATION MODEL (mirrors the web client's app.js):
+///   - Token saved -> go straight into Flare (FlareClientViewController)
+///   - No token    -> show this Login UI
+///   - Flare is presented FROM this controller and this controller is never
+///     dismissed. FlareClientViewController.clearStorage() removes the token and
+///     calls dismiss(), so Sign Out lands right back here.
 class LoginViewController: UIViewController {
-    var baseHttpUrl: String = ""
-    var wsUrl: String = ""
-    var entryScreen: String = "home"
-    var entryParams: [String: Any]?
+
+    // ── PRODUCTION SWITCH ───────────────────────────────────────────────────
+    // nil                -> dev mode: show the inline "Server URL" bar.
+    // "https://x.com/"   -> production: URL is locked, the bar is hidden.
+    private let fixedServerUrl: String? = nil
+
+    // Same UserDefaults keys that FlareClientViewController uses.
+    private let prefUrlKey    = "last_http_url"
+    private let prefTokenKey  = "flare_auth_token"
+    private let defaultDevUrl = "http://localhost:4000/"
+
+    // Parsed from the chosen server URL by parseServerUrl().
+    private var currentServerUrl: String = ""
+    private var baseHttpUrl: String = ""      // scheme://host[:port] ONLY (auth requests)
+    private var wsUrl: String = ""            // ws(s)://host[:port]/socket
+    private var entryScreen: String = "home"  // path of the URL, or "home"
+    private var entryParams: [String: Any]?   // query string, or nil
 
     private var isRegisterMode = false
+    private var isUrlEditorOpen = false
 
     private let scrollView = UIScrollView()
     private let stackView = UIStackView()
@@ -22,6 +44,15 @@ class LoginViewController: UIViewController {
     private let btnToggleMode = UIButton(type: .system)
     private let btnGuest = UIButton(type: .system)
     private let spinner = UIActivityIndicatorView(style: .medium)
+
+    // Dev-only inline Server URL section
+    private let devServerCard = UIView()
+    private let lblServerUrl = UILabel()
+    private let btnToggleUrl = UIButton(type: .system)
+    private let urlEditorStack = UIStackView()
+    private let tfServerUrl = UITextField()
+    private let btnApplyUrl = UIButton(type: .system)
+    private let btnResetUrl = UIButton(type: .system)
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -84,13 +115,17 @@ class LoginViewController: UIViewController {
         btnGuest.setTitleColor(.gray, for: .normal)
         btnGuest.addTarget(self, action: #selector(handleGuest), for: .touchUpInside)
 
-        [titleLabel, lblSubtitle, lblError, tfFirstName, tfLastName, tfEmail, tfPassword, tfConfirmPassword, btnLogin, btnToggleMode, btnGuest].forEach {
+        setupDevServerCard()
+
+        [titleLabel, lblSubtitle, lblError, tfFirstName, tfLastName, tfEmail, tfPassword,
+         tfConfirmPassword, btnLogin, btnToggleMode, btnGuest, devServerCard].forEach {
             stackView.addArrangedSubview($0)
         }
         stackView.setCustomSpacing(4, after: titleLabel)
         stackView.setCustomSpacing(24, after: lblSubtitle)
         stackView.setCustomSpacing(20, after: tfConfirmPassword)
         stackView.setCustomSpacing(16, after: btnToggleMode)
+        stackView.setCustomSpacing(20, after: btnGuest)
 
         spinner.translatesAutoresizingMaskIntoConstraints = false
         spinner.color = .white
@@ -111,6 +146,217 @@ class LoginViewController: UIViewController {
             spinner.centerXAnchor.constraint(equalTo: btnLogin.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: btnLogin.centerYAnchor)
         ])
+
+        loadInitialServerConfig()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // Runs again when Flare is dismissed (Flare is .fullScreen), so the
+        // spinner / buttons are never left stuck from an earlier request.
+        resetUiState()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+
+        // Same as web app.js: a saved token means "go straight into Flare".
+        //
+        // This also runs when Flare is dismissed. Two cases:
+        //   - Sign Out / rejected token: Flare removed the token first -> nothing happens,
+        //     the Login UI stays visible.
+        //   - User swiped back on Flare's ROOT screen (token still saved): iOS has no
+        //     "exit app", so Flare simply re-opens instead of leaving the user on a
+        //     Login screen while logged in (where "Guest" would silently replace
+        //     their identity).
+        //
+        // `presentedViewController == nil` prevents presenting twice.
+        guard presentedViewController == nil,
+              let storedToken = UserDefaults.standard.string(forKey: prefTokenKey),
+              !storedToken.isEmpty else { return }
+
+        FlareClientViewController.launch(
+            from: self,
+            wsUrl: wsUrl,
+            entryScreen: entryScreen,
+            token: storedToken,
+            entryParams: entryParams
+        )
+    }
+
+    // MARK: - Dev server URL bar
+
+    private func setupDevServerCard() {
+        devServerCard.backgroundColor = UIColor(red: 238/255, green: 241/255, blue: 244/255, alpha: 1)
+        devServerCard.layer.cornerRadius = 10
+        // Production: hide the whole section.
+        devServerCard.isHidden = (fixedServerUrl != nil)
+
+        lblServerUrl.font = .systemFont(ofSize: 12)
+        lblServerUrl.textColor = UIColor(red: 93/255, green: 109/255, blue: 126/255, alpha: 1)
+        lblServerUrl.lineBreakMode = .byTruncatingMiddle
+
+        btnToggleUrl.setTitle("Change", for: .normal)
+        btnToggleUrl.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
+        btnToggleUrl.setTitleColor(UIColor(red: 52/255, green: 152/255, blue: 219/255, alpha: 1), for: .normal)
+        btnToggleUrl.setContentHuggingPriority(.required, for: .horizontal)
+        btnToggleUrl.addTarget(self, action: #selector(toggleUrlEditor), for: .touchUpInside)
+
+        let headerRow = UIStackView(arrangedSubviews: [lblServerUrl, btnToggleUrl])
+        headerRow.axis = .horizontal
+        headerRow.spacing = 8
+        headerRow.alignment = .center
+
+        configureField(tfServerUrl, placeholder: defaultDevUrl, keyboard: .URL)
+        tfServerUrl.font = .systemFont(ofSize: 13)
+        tfServerUrl.clearButtonMode = .whileEditing
+
+        let hint = UILabel()
+        hint.text = "Supports path/params, e.g. http://localhost:4000/counter"
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .gray
+        hint.numberOfLines = 0
+
+        btnResetUrl.setTitle("Reset", for: .normal)
+        btnResetUrl.titleLabel?.font = .systemFont(ofSize: 12)
+        btnResetUrl.setTitleColor(.gray, for: .normal)
+        btnResetUrl.addTarget(self, action: #selector(resetUrlTapped), for: .touchUpInside)
+
+        btnApplyUrl.setTitle("Apply", for: .normal)
+        btnApplyUrl.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
+        btnApplyUrl.backgroundColor = UIColor(red: 52/255, green: 152/255, blue: 219/255, alpha: 1)
+        btnApplyUrl.setTitleColor(.white, for: .normal)
+        btnApplyUrl.layer.cornerRadius = 8
+        btnApplyUrl.contentEdgeInsets = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
+        btnApplyUrl.addTarget(self, action: #selector(applyUrlTapped), for: .touchUpInside)
+
+        let spacer = UIView()
+        let btnRow = UIStackView(arrangedSubviews: [spacer, btnResetUrl, btnApplyUrl])
+        btnRow.axis = .horizontal
+        btnRow.spacing = 8
+
+        urlEditorStack.axis = .vertical
+        urlEditorStack.spacing = 8
+        urlEditorStack.isHidden = true
+        [tfServerUrl, hint, btnRow].forEach { urlEditorStack.addArrangedSubview($0) }
+
+        let outer = UIStackView(arrangedSubviews: [headerRow, urlEditorStack])
+        outer.axis = .vertical
+        outer.spacing = 10
+        outer.translatesAutoresizingMaskIntoConstraints = false
+        devServerCard.addSubview(outer)
+
+        NSLayoutConstraint.activate([
+            outer.topAnchor.constraint(equalTo: devServerCard.topAnchor, constant: 12),
+            outer.bottomAnchor.constraint(equalTo: devServerCard.bottomAnchor, constant: -12),
+            outer.leadingAnchor.constraint(equalTo: devServerCard.leadingAnchor, constant: 12),
+            outer.trailingAnchor.constraint(equalTo: devServerCard.trailingAnchor, constant: -12)
+        ])
+    }
+
+    /// Loads the fixed URL (prod) or the last saved dev URL, and parses it.
+    private func loadInitialServerConfig() {
+        let raw = fixedServerUrl
+            ?? UserDefaults.standard.string(forKey: prefUrlKey)
+            ?? defaultDevUrl
+        let resolved = raw.isEmpty ? defaultDevUrl : raw
+        parseServerUrl(resolved)
+        tfServerUrl.text = currentServerUrl
+        lblServerUrl.text = "Server: \(currentServerUrl)"
+    }
+
+    private func setUrlEditorOpen(_ open: Bool) {
+        isUrlEditorOpen = open
+        urlEditorStack.isHidden = !open
+        btnToggleUrl.setTitle(open ? "Hide" : "Change", for: .normal)
+        if open {
+            tfServerUrl.text = currentServerUrl
+            tfServerUrl.becomeFirstResponder()
+        } else {
+            tfServerUrl.resignFirstResponder()
+        }
+    }
+
+    @objc private func toggleUrlEditor() {
+        setUrlEditorOpen(!isUrlEditorOpen)
+    }
+
+    @objc private func applyUrlTapped() {
+        if applyUrlFromInput() {
+            setUrlEditorOpen(false)
+            lblError.isHidden = true
+        }
+    }
+
+    @objc private func resetUrlTapped() {
+        tfServerUrl.text = defaultDevUrl
+        if applyUrlFromInput() {
+            setUrlEditorOpen(false)
+            lblError.isHidden = true
+        }
+    }
+
+    /// Validates + saves the URL typed in the editor. Returns false (and shows an error) if invalid.
+    private func applyUrlFromInput() -> Bool {
+        if fixedServerUrl != nil { return true } // locked in production
+        let raw = (tfServerUrl.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty,
+              raw.hasPrefix("http://") || raw.hasPrefix("https://"),
+              let url = URL(string: raw),
+              let host = url.host, !host.isEmpty else {
+            showError("Enter a valid http:// or https:// server URL")
+            return false
+        }
+        UserDefaults.standard.set(raw, forKey: prefUrlKey)
+        parseServerUrl(raw)
+        lblServerUrl.text = "Server: \(currentServerUrl)"
+        return true
+    }
+
+    /// Splits a URL into the pieces Flare needs.
+    /// baseHttpUrl is scheme+host+port ONLY (the path must never leak into auth URLs);
+    /// the path becomes the entry screen, the query string becomes the join params.
+    private func parseServerUrl(_ raw: String) {
+        currentServerUrl = raw
+        guard let url = URL(string: raw), let host = url.host, !host.isEmpty else {
+            baseHttpUrl = "http://localhost:4000"
+            wsUrl = "ws://localhost:4000/socket"
+            entryScreen = "home"
+            entryParams = nil
+            return
+        }
+
+        let scheme = url.scheme == "https" ? "https" : "http"
+        let wsScheme = url.scheme == "https" ? "wss" : "ws"
+        let portStr = url.port != nil ? ":\(url.port!)" : ""
+
+        baseHttpUrl = "\(scheme)://\(host)\(portStr)"
+        wsUrl = "\(wsScheme)://\(host)\(portStr)/socket"
+
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        entryScreen = path.isEmpty ? "home" : path
+
+        var parsedParams: [String: Any]?
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let items = components.queryItems, !items.isEmpty {
+            var p = [String: Any]()
+            for item in items { p[item.name] = item.value ?? "" }
+            parsedParams = p
+        }
+        entryParams = parsedParams
+    }
+
+    // MARK: - UI helpers
+
+    private func resetUiState() {
+        spinner.stopAnimating()
+        btnLogin.setTitle(isRegisterMode ? "Create Account" : "Sign In", for: .normal)
+        btnLogin.isEnabled = true
+        btnGuest.isEnabled = true
+        btnToggleUrl.isEnabled = true
+        btnApplyUrl.isEnabled = true
+        btnResetUrl.isEnabled = true
+        lblError.isHidden = true
     }
 
     private func configureField(_ field: UITextField, placeholder: String, keyboard: UIKeyboardType = .default, secure: Bool = false) {
@@ -122,6 +368,8 @@ class LoginViewController: UIViewController {
         field.isSecureTextEntry = secure
         field.heightAnchor.constraint(equalToConstant: 48).isActive = true
     }
+
+    // MARK: - Login / Register / Guest
 
     @objc private func toggleMode() {
         isRegisterMode.toggle()
@@ -136,6 +384,9 @@ class LoginViewController: UIViewController {
     }
 
     @objc private func handleSubmit() {
+        // If the user typed a URL but didn't press Apply, apply it now.
+        if isUrlEditorOpen && !applyUrlFromInput() { return }
+
         let email = (tfEmail.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let password = tfPassword.text ?? ""
 
@@ -170,6 +421,7 @@ class LoginViewController: UIViewController {
     }
 
     @objc private func handleGuest() {
+        if isUrlEditorOpen && !applyUrlFromInput() { return }
         makeAuthRequest(path: "/auth/guest", payload: [:])
     }
 
@@ -188,6 +440,9 @@ class LoginViewController: UIViewController {
         btnLogin.setTitle("", for: .normal)
         btnLogin.isEnabled = false
         btnGuest.isEnabled = false
+        btnToggleUrl.isEnabled = false
+        btnApplyUrl.isEnabled = false
+        btnResetUrl.isEnabled = false
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -201,6 +456,9 @@ class LoginViewController: UIViewController {
                 self.btnLogin.setTitle(self.isRegisterMode ? "Create Account" : "Sign In", for: .normal)
                 self.btnLogin.isEnabled = true
                 self.btnGuest.isEnabled = true
+                self.btnToggleUrl.isEnabled = true
+                self.btnApplyUrl.isEnabled = true
+                self.btnResetUrl.isEnabled = true
 
                 if let error = error {
                     self.showError("Network error: \(error.localizedDescription)")
@@ -220,12 +478,18 @@ class LoginViewController: UIViewController {
                     return
                 }
 
-                let presenting = self.presentingViewController
-                self.dismiss(animated: true) {
-                    if let presenter = presenting {
-                        FlareClientViewController.launch(from: presenter, wsUrl: self.wsUrl, entryScreen: self.entryScreen, token: token, entryParams: self.entryParams)
-                    }
-                }
+                if self.isUrlEditorOpen { self.setUrlEditorOpen(false) }
+
+                // IMPORTANT: present Flare FROM self and do NOT dismiss this controller.
+                // When Flare later calls clearStorage() -> dismiss(animated: true),
+                // control returns straight here.
+                FlareClientViewController.launch(
+                    from: self,
+                    wsUrl: self.wsUrl,
+                    entryScreen: self.entryScreen,
+                    token: token,
+                    entryParams: self.entryParams
+                )
             }
         }.resume()
     }

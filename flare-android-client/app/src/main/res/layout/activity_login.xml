@@ -174,5 +174,107 @@
             android:background="#00000000"
             style="?android:attr/borderlessButtonStyle" />
 
+                <!-- ═══════════════════════════════════════════════════════════
+             DEV-ONLY server URL bar.
+             LoginActivity hides this whole section (GONE) when
+             FIXED_SERVER_URL != null (production).
+             ═══════════════════════════════════════════════════════════ -->
+        <LinearLayout
+            android:id="@+id/ll_dev_server_section"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:layout_marginTop="24dp"
+            android:padding="12dp"
+            android:background="#EEF1F4">
+
+            <!-- Collapsed row: current URL + "Change" toggle -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:id="@+id/tv_server_url"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Server: http://10.0.2.2:4000/"
+                    android:textColor="#5D6D7E"
+                    android:textSize="12sp"
+                    android:ellipsize="middle"
+                    android:singleLine="true" />
+
+                <TextView
+                    android:id="@+id/btn_toggle_url"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Change"
+                    android:textColor="#3498DB"
+                    android:textStyle="bold"
+                    android:textSize="12sp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="4dp" />
+            </LinearLayout>
+
+            <!-- Expanded editor (hidden until "Change" is tapped) -->
+            <LinearLayout
+                android:id="@+id/ll_url_editor"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:layout_marginTop="10dp"
+                android:visibility="gone">
+
+                <EditText
+                    android:id="@+id/et_server_url"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:inputType="textUri"
+                    android:hint="http://10.0.2.2:4000/"
+                    android:selectAllOnFocus="true"
+                    android:paddingHorizontal="12dp"
+                    android:textSize="13sp"
+                    android:background="#FFFFFF" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="Supports path/params, e.g. http://10.0.2.2:4000/counter"
+                    android:textColor="#7F8C8D"
+                    android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="end"
+                    android:layout_marginTop="8dp">
+
+                    <Button
+                        android:id="@+id/btn_reset_url"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:text="Reset"
+                        android:textSize="12sp"
+                        android:textColor="#7F8C8D"
+                        android:background="#00000000"
+                        style="?android:attr/borderlessButtonStyle" />
+
+                    <Button
+                        android:id="@+id/btn_apply_url"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="8dp"
+                        android:text="Apply"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:backgroundTint="#3498DB" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+
     </LinearLayout>
 </ScrollView>
