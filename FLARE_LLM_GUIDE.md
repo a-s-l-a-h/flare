@@ -28,7 +28,7 @@ Evidence tags:
 8. **Layouts are identical for every user.** The layout file is static per screen name and is cached by hash (§1.1). Personalize with state variables (`flare_*`), never by generating different layout JSON per user.
 9. **Reserved join param: `_layout_hash`.** Never use that key in `navigate/3` params or in your own params. The server strips it before `topic/2`, `authorize/2`, `mount/2`.
 10. **State is explicit.** A plain `assign` is screen-local and dies with the screen. The database is the source of truth: read it in `mount/2`. Use `put_user_state`/`get_user_state` only for cheap navigation memory (§4.6), and `global_keys` only for values that must stay in sync across all of a user's open screens.
-
+11. **Paginate lists.** Every list rendered with `item_builder` should be paginated on the server whenever it can grow beyond a few dozen rows (§5.5). Diffing is flat-key, so one changed row resends the whole array on every patch. Only send the full table when it is known to be small.
 ---
 
 ## 1. Architecture and wire lifecycle
@@ -350,6 +350,8 @@ This file is part of the layout hash: changing it refreshes client caches (§1.1
 ### 4.4 `global_keys`
 A key listed there is saved via `UserStateStore.update` and broadcast to **all** open channels of that user. It is also the **only** kind of value restored automatically into `socket.assigns` on join. Template: `:flare_active_tab`. Everything else is screen-local (patched only to its own channel, not stored).
 
+**Use it sparingly.** Tiny values that must stay identical everywhere only (active tab, theme, unread badge count). Never lists, large maps, or real DB data. Reasons: it is automatic and implicit (an `assign` anywhere silently stores and broadcasts), it is the only thing restored on join without the developer asking, and every change fans out to all of the user's open channels. Prefer `put_user_state`/`get_user_state` (§4.6) for everything else, and keep the `global_keys` list short. When generating code, do **not** add keys to `global_keys` unless the user asks for live cross-screen sync.
+
 Caveat: if a screen's `mount/2` assigns a global key unconditionally (template `Dock` assigns `flare_active_tab: "home"`), it overrides the restored value. To keep the restored value use `Map.get(socket.assigns, :flare_active_tab, "home")`.
 
 ### 4.5 `"exported": true`
@@ -385,6 +387,42 @@ Rules (violations raise `ArgumentError`):
 - keys are atoms starting with `flare_`
 - values are JSON-encodable and **never `nil`** (use `delete_user_state/2` to remove)
 - after `put_user_state`, a plain `assign` of the same key does **not** update the stored copy; call `put_user_state` again.
+
+The store only serves **one user** (their own screens and devices). It never shares values between different users; use `topic/2` + `broadcast_to_topic` (§8) for that.
+
+### 4.7 DB-only mode (the store is optional)
+
+The store can be avoided entirely with **zero framework edits**:
+
+- Don't call `put_user_state`, `sync_user_state` or `get_user_state`.
+- Leave `global_keys` as `[]` (or remove it).
+
+Then `do_mount` skips the store lookup, `terminate` saves an empty map (a no-op), and no per-user process is ever created. Each screen reads the DB in `mount/2` and writes the DB in `handle_event/3`.
+
+Trade-off: values like "active tab" must either go to the DB (a write per tap) or be dropped. The template dock uses `flare_active_tab` as a global key, so for DB-only: remove it from `config :flare, global_keys` in `config.exs` and from the dock, and derive the active tab from something else (a DB value or the join params).
+
+What touches the store: `put_user_state`, `sync_user_state`, `global_keys`. What is pure PubSub and does **not** touch it: `cross_device_update`, `push_to_user`, `broadcast_to_screen`, `broadcast_to_topic`.
+
+### 4.8 Back button and where `mount/2` gets its values
+
+Back leaves the content channel and rejoins the previous screen with its saved join params; `mount/2` runs again. Flare restores nothing on its own except `global_keys`. The developer chooses the source in `mount/2`:
+
+```elixir
+def mount(_params, socket) do
+  # Option A: DB only (store never touched)
+  tab = Settings.get_tab(socket.user_id)
+
+  # Option B: store first, DB as fallback
+  tab = get_user_state(socket, :flare_tab) || Settings.get_tab(socket.user_id) || "overview"
+
+  # Option C: store with a plain default
+  # tab = get_user_state(socket, :flare_tab, "overview")
+
+  {:ok, assign(socket, flare_tab: tab)}
+end
+```
+
+`get_user_state` returns `nil` (or the default) when nothing is stored or the idle timeout cleared the store, so falling back to the DB with `||` is the safe pattern. Default to Option A for real data and Option B/C only for ephemeral UI memory.
 
 ---
 
@@ -493,6 +531,111 @@ Unknown task → "Action unavailable" toast/alert.
 
 ### 5.5 Dynamic lists: `item_builder`
 
+`item_builder` renders one UI element per entry of an array variable. It is the only way
+to build server-driven lists. Never generate N copies of a div by hand, and never build
+list layout JSON per user (layouts are static, §0 #8).
+
+**Always paginate (§0 #11).** Flat-key diffing resends the **whole** array whenever any
+row changes, and `init.state` carries the whole array on every join. Assign only the
+current page from the DB (about 20 rows) plus `flare_page` and `flare_has_more`, and give
+the user Previous / Next (or Load more) actions. Send everything only if the table is known
+to stay small (a few dozen rows). When in doubt, paginate.
+
+**Where it can be used [D]:** `container`, `gallery`, `pager`. Inside any of these use
+**either** `items` **or** `item_builder`, never both. Prefer `gallery` for long lists
+(rows are recycled); `container` renders every row.
+
+**Fields**
+
+| Field | Required | Meaning |
+|---|---|---|
+| `data` | yes | Expression returning the array, e.g. `"@{flare_tasks}"` |
+| `data_element_name` | yes (always set it) | Name of the loop variable inside prototypes (`task`, `item`, …). Must differ between nested loops. |
+| `prototypes` | yes | List of `{ "div": {...}, "selector"?: "<bool expr>", "id"?: "<string>" }` |
+
+**Prototype selection:** prototypes are tried in order; the first whose `selector` is true
+is used. Omit `selector` on the last one so it acts as the default. Use this for row
+variants (done/not done, header/row/footer, different `type` per item).
+
+**Reading the loop variable:** no dot syntax. Use
+`getStringFromDict(task,'title')`, `getIntegerFromDict`, `getNumberFromDict`,
+`getBooleanFromDict`, `getDictFromDict`, `getArrayFromDict`.
+
+**Rules**
+1. Declare the array in `state/<screen>.json` (`"type":"array"`). Mandatory (§4.2).
+2. Assign a list of string-keyed maps with non-nil primitive values (§4.3). Every row of
+   the same variant should have the same keys. Send `nil` as `""`/`0`/`false`.
+3. Include in each item everything the row needs, including its `id` and any display
+   index (`"n" => i + 1`). Do not rely on a built-in loop index.
+4. Actions inside rows carry row data in **`action.url`** with `encodeUri(...)`, never in
+   `payload`: `flare://action?flare_action=toggle_task&id=@{encodeUri(getStringFromDict(task,'id'))}`.
+5. Pending variables are per action name, not per row. Tapping one row dims every row that
+   binds the same `local_flare_pending_<action>`.
+6. Empty list: nothing renders. Assign a boolean `flare_has_items` and bind an
+   "empty state" element's `visibility` to it.
+7. Paginate on the server (see the pattern below). Fetch `page_size + 1` rows to compute
+   `flare_has_more` without a count query.
+8. Give vertical `gallery` an explicit size (`match_parent` + `weight: 1` inside a column).
+9. Android parses strictly: unknown properties/enums inside prototypes fail the whole screen.
+10. Declare `flare_page` (integer), `flare_has_more` (boolean) and `flare_has_items` (boolean) in `state/*.json` too.
+
+**Pagination pattern (server)**
+
+```elixir
+@page_size 20
+
+@impl true
+def mount(_params, socket), do: {:ok, load_page(socket, 1)}
+
+@impl true
+def handle_event("next_page", _p, socket),
+  do: {:noreply, load_page(socket, socket.assigns.flare_page + 1)}
+
+def handle_event("prev_page", _p, socket),
+  do: {:noreply, load_page(socket, max(socket.assigns.flare_page - 1, 1))}
+
+def handle_event(_e, _p, socket), do: {:noreply, socket}
+
+defp load_page(socket, page) do
+  rows = Tasks.list_for_user(socket.user_id, limit: @page_size + 1, offset: (page - 1) * @page_size)
+
+  assign(socket,
+    flare_page: page,
+    flare_has_more: length(rows) > @page_size,
+    flare_has_items: rows != [],
+    flare_tasks: rows |> Enum.take(@page_size) |> Enum.map(&row/1)
+  )
+end
+
+defp row(t), do: %{"id" => to_string(t.id), "title" => t.title || "", "done" => t.done == true}
+```
+
+If the same data is changed from another device, reload the **current page**, not the whole
+table: `load_page(socket, socket.assigns.flare_page)`. Prefer the DB (offset/limit or
+keyset) over keeping big lists in `put_user_state` or `global_keys`.
+
+**Pagination controls (layout)**
+
+```json
+{ "type":"container", "orientation":"horizontal", "margins":{"top":8}, "items":[
+  { "type":"text", "text":"← Prev", "width":{"type":"match_parent"}, "weight":1,
+    "text_alignment_horizontal":"center",
+    "alpha":"@{flare_page > 1 ? 1.0 : 0.3}",
+    "action":{"log_id":"btn_prev","url":"flare://action?flare_action=prev_page"} },
+  { "type":"text", "text":"Page @{flare_page}", "width":{"type":"match_parent"}, "weight":1,
+    "text_alignment_horizontal":"center" },
+  { "type":"text", "text":"Next →", "width":{"type":"match_parent"}, "weight":1,
+    "text_alignment_horizontal":"center",
+    "alpha":"@{flare_has_more ? 1.0 : 0.3}",
+    "action":{"log_id":"btn_next","url":"flare://action?flare_action=next_page"} } ] }
+```
+
+(The server must ignore `prev_page` on page 1 and `next_page` when there is no next page;
+`load_page` above already clamps the lower bound, and `Enum.take` plus `flare_has_more`
+handle the upper one.)
+
+**Example: two row variants (selector), vertical gallery**
+
 ```json
 { "type": "gallery", "orientation": "vertical",
   "width": {"type":"match_parent"}, "height": {"type":"match_parent"}, "weight": 1, "item_spacing": 8,
@@ -500,8 +643,11 @@ Unknown task → "Action unavailable" toast/alert.
     "data": "@{flare_tasks}",
     "data_element_name": "task",
     "prototypes": [
-      { "selector": "@{getBooleanFromDict(task, 'done')}",
-        "div": { "type":"text", "text":"✅ @{getStringFromDict(task,'title')}" } },
+      { "selector": "@{getBooleanFromDict(task,'done')}",
+        "div": { "type":"text", "text":"✅ @{getStringFromDict(task,'title')}",
+                 "text_color":"#8A8A9E",
+                 "action": { "log_id":"btn_untoggle",
+                   "url":"flare://action?flare_action=toggle_task&id=@{encodeUri(getStringFromDict(task,'id'))}" } } },
       { "div": { "type":"container", "orientation":"horizontal",
           "paddings": {"left":14,"right":14,"top":12,"bottom":12},
           "background": [{"type":"solid","color":"@{local_dark_mode ? '#1C1C2E' : '#FFFFFF'}"}],
@@ -513,7 +659,35 @@ Unknown task → "Action unavailable" toast/alert.
     ]
   } }
 ```
-1. Declare the array (mandatory). 2. Assign a list of string-keyed maps, non-nil primitives. 3. Read fields with `getStringFromDict/getIntegerFromDict/getNumberFromDict/getBooleanFromDict/getDictFromDict/getArrayFromDict` (no dot syntax in loops; avoid `getOpt…`). 4. Always set `data_element_name`. 5. Prototypes tried in order; first true `selector` wins; omit selector on the last. 6. Loop actions carry data in `action.url` with `encodeUri`. 7. Pending vars are per action name, not per row.
+
+**Example: horizontal card carousel**
+
+```json
+{ "type": "gallery", "orientation": "horizontal",
+  "width": {"type":"match_parent"}, "height": {"type":"wrap_content"}, "item_spacing": 12,
+  "paddings": {"left":20,"right":20},
+  "item_builder": { "data":"@{flare_products}", "data_element_name":"p", "prototypes":[
+    { "div": { "type":"container", "orientation":"vertical",
+        "width":{"type":"fixed","value":160},
+        "background":[{"type":"solid","color":"@{local_dark_mode ? '#1C1C2E' : '#FFFFFF'}"}],
+        "border":{"corner_radius":14}, "paddings":{"top":12,"bottom":12,"left":12,"right":12},
+        "items":[
+          { "type":"text", "text":"@{getStringFromDict(p,'name')}", "font_weight":"bold" },
+          { "type":"text", "text":"$@{getNumberFromDict(p,'price')}", "font_size":13 } ],
+        "action":{"log_id":"btn_open_product",
+          "url":"flare://action?flare_action=open_product&id=@{encodeUri(getStringFromDict(p,'id'))}"} } } ] } }
+```
+
+**Example: nested loops (different `data_element_name`)**
+
+```json
+"item_builder": { "data":"@{flare_sections}", "data_element_name":"sec", "prototypes":[
+  { "div": { "type":"container", "orientation":"vertical", "items":[
+      { "type":"text", "text":"@{getStringFromDict(sec,'title')}", "font_weight":"bold" } ],
+    "item_builder": { "data":"@{getArrayFromDict(sec,'rows')}", "data_element_name":"row", "prototypes":[
+      { "div": { "type":"text", "text":"@{getStringFromDict(row,'label')}" } } ] } } } ] }
+```
+(Nested `item_builder` and `getArrayFromDict` as a `data` source are standard DivKit **[D]**, not exercised in the template. Test on Android first (strict parsing). If it fails, flatten the data on the server into one list with a `kind` field and use `selector` to pick the prototype. Paginate the flattened list too.)
 
 ### 5.6 Pending-state UI
 ```json
@@ -877,6 +1051,8 @@ Router: `screen "tasks", MyApp.FlareApp.Screens.Tasks, dock: true`
 | Pending dim never works on Android | `local_flare_pending_<a>` not declared |
 | Value gone after navigating away/back | It was a plain `assign` (screen-local). Use `put_user_state` + `get_user_state` in `mount/2`, or add the key to `global_keys` |
 | `get_user_state` returns the default | Value was only `assign`ed, never `put_user_state`d; or the idle timeout expired the store (cache only, reload from DB) |
+| Value resets after Back although it was `put_user_state`d | Idle timeout (`user_state_timeout`) cleared the store; use `get_user_state(...) \|\| db_value` in `mount/2` |
+| List screen is slow / large patches | Whole array resent on every change; paginate on the server (§5.5) |
 | `put_user_state` raises `ArgumentError` | Key not an atom starting with `flare_`, or value is `nil` (use `delete_user_state`) |
 | Stored value doesn't change after `assign` | After `put_user_state`, call `put_user_state` again to update the stored copy |
 | Restored global key overwritten on join | `mount/2` assigns it unconditionally; use `Map.get(socket.assigns, :key, default)` |
@@ -940,6 +1116,8 @@ Reserved envelope fields: layout_hash layout_cached dock directives
 - [ ] Plugin invocations: params in URL; `expect_fields` in both payload and URL.
 - [ ] `handle_event` has a catch-all; query values parsed as strings; returns `{:noreply, socket}`/`{:error,_}`; `handle_info` returns `{:noreply, socket}`.
 - [ ] List rows string-keyed maps; `item_builder` uses `getXFromDict` and a declared array.
+- [ ] Lists that can grow are paginated on the server (`flare_page`, `flare_has_more`, prev/next actions); no full-table assigns.
+- [ ] `global_keys` untouched unless live cross-screen sync was requested; `mount/2` chooses its source explicitly (DB first, `get_user_state` only for ephemeral UI memory).
 - [ ] DivKit JSON: `card.log_id`, `state_id`, `"templates": {}`, `log_id` on each action, single quotes in expressions, valid enums, top padding ~56.
 - [ ] State is explicit: real data read from the DB in `mount/2`; navigation memory only via `put_user_state`/`get_user_state` (atom `flare_` keys, never nil); no reliance on automatic restore except `global_keys`.
 - [ ] Sync strategy chosen deliberately: `cross_device_update` (same user; `:auto` needs declarations), `global_keys`, `broadcast_to_topic` (multi-user).

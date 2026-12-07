@@ -19,8 +19,97 @@ SDKs, and how to build a new project on top of it.
 
 ---
 
+## Why Flare Is Built on Processes (and What `UserStateStore` Is For)
+
+### Every screen is its own process
+
+Each open screen is one Phoenix Channel process (`flare:<screen>`), and the dock is
+another. A user with Home open and the dock showing has two small, isolated processes.
+
+```text
+ Phone socket ─┬─ channel flare:home     (your assigns live here)
+               └─ channel flare:dock     (your assigns live here)
+
+ Flare.UserSupervisor ── UserStateStore("user_123")   <- lives OUTSIDE the channels
+```
+
+What this gives you:
+
+- **A bug in one screen cannot take down anything else.** If `handle_event/3` crashes,
+  only that channel dies. Phoenix tells that one client, the client rejoins, and
+  `mount/2` runs again. Other screens, tabs and users never notice.
+- **Users are isolated from each other.** One user's crash never touches another's.
+
+The price: assigns live inside the channel process, so they **die with the screen**, and
+a screen cannot read another screen's assigns.
+
+### What `UserStateStore` is for
+
+It is a small per-user in-memory **cache** that lives outside the channels, so a few
+values can outlive a screen. It is created lazily on the first write, reads never create
+it, and it stops after `user_state_timeout` of inactivity.
+
+Use it for **ephemeral UI state**: active tab, a selected filter, a draft, "last section
+I looked at". Writing these to the database on every tap would be wasteful and would
+need a schema for throwaway data.
+
+It only serves one user. It shares values between **that user's** screens and devices,
+never between different users (use `topic/2` + `broadcast_to_topic` for that).
+
+Do **not** use it as a database:
+
+| Data | Where it belongs |
+|---|---|
+| Orders, profiles, counters, anything that must survive restarts or be shared across devices | **Database**, read in `mount/2` |
+| Navigation memory, UI preferences for the session | `put_user_state` / `get_user_state` |
+| A tiny value that must stay live-synced across all of a user's open screens | `global_keys` |
+
+Losing the store (idle timeout, node crash, owner change) is safe by design: the next
+`mount/2` reloads from the DB and falls back to defaults.
+
+### It is explicit, not magic
+
+Going back or opening a screen simply runs `mount/2` again. Nothing is restored for you
+except `global_keys`:
+
+```elixir
+def mount(_params, socket) do
+  user = Accounts.get_user!(socket.user_id)                  # DB = source of truth
+  tab  = get_user_state(socket, :flare_tab, "overview")      # cache = navigation memory
+  {:ok, assign(socket, flare_username: user.name, flare_tab: tab)}
+end
+
+def handle_event("pick_tab", %{"tab" => tab}, socket),
+  do: {:noreply, put_user_state(socket, :flare_tab, tab)}    # assigns AND stores
+```
+
+### It is optional
+
+If you never call `put_user_state` / `sync_user_state` and configure no `global_keys`, no
+per-user process is ever created and Flare runs on your database alone. See
+[Using only the database](#using-only-the-database-no-userstatestore).
+
+### Cross-device sync does not need it
+
+`Flare.cross_device_update/3` is plain PubSub: it patches the user's other open
+connections and stores nothing. Only `sync_user_state`, `global_keys` and
+`put_user_state` touch the store.
+
+### Multiple nodes
+
+Off by default. With `config :flare, distributed: true`, each user's store lives on one
+owner node (rendezvous hash over nodes registered in `:pg`), and other nodes reach it
+with one `:erpc` call. This only decides **where the store lives**. Nodes must still be
+clustered (e.g. `dns_cluster`/`libcluster`) for PubSub to span them. The template does not
+start `DNSCluster` yet; add `{:dns_cluster, "~> 0.1"}` to deps and
+`{DNSCluster, query: Application.get_env(:my_app, :dns_cluster_query) || :ignore}` to your
+supervisor children before going multi-node.
+
+---
+
 ## Table of Contents
 
+0. [Why Flare Is Built on Processes (and What `UserStateStore` Is For)](#why-flare-is-built-on-processes-and-what-userstatestore-is-for)
 1. [What Flare Is](#what-flare-is)
 2. [How It Works (30 second version)](#how-it-works-30-second-version)
 3. [Getting a New Project Up and Running](#getting-a-new-project-up-and-running)
@@ -736,8 +825,62 @@ A key listed here is:
 - broadcast live to **all** of that user's open channels (other screens, other devices),
 - the **only** kind of value restored automatically into `socket.assigns` on join.
 
-Caveat: if a screen's `mount/2` assigns a global key unconditionally, it overrides the
-restored value. Use `Map.get(socket.assigns, :flare_active_tab, "home")` to keep it.
+**Is `global_keys` a good idea? Use it sparingly.** Keep it for tiny values that must
+stay identical everywhere: `flare_active_tab`, a theme, an unread badge count. Do not use
+it for lists, large maps, or anything that is really DB data.
+
+Reasons for caution:
+
+- It is automatic and implicit (the opposite of the explicit API above): an `assign`
+  anywhere silently stores and broadcasts the value.
+- It is the only thing restored on join without the developer asking.
+- A screen's `mount/2` can override the restored value (the template dock does this).
+  Use `Map.get(socket.assigns, :flare_active_tab, "home")` to keep the restored value.
+- Every change fans out to all of that user's open channels.
+
+The feature is opt-in via config. Keep the list short and prefer
+`put_user_state` / `get_user_state` for everything else.
+
+### Using only the database (no `UserStateStore`)
+
+You can run Flare on your database alone, with **zero framework edits**:
+
+- Don't call `put_user_state`, `sync_user_state` or `get_user_state`.
+- Leave `global_keys` as `[]` (or remove it).
+
+Then `do_mount` skips the store lookup, `terminate` saves an empty map (a no-op), and no
+per-user process is ever created. Each screen reads the DB in `mount/2` and writes the DB
+in `handle_event/3`.
+
+Trade-off: values like "active tab" must either go to the DB (a write per tap) or be
+dropped. The template dock uses `flare_active_tab` as a global key, so if you go DB-only,
+remove it from `config :flare, global_keys` in `config.exs` and from the dock, and derive
+the active tab from something else (a DB value or the join params).
+
+### Back button: you decide where values come from
+
+Going back leaves the channel and rejoins the previous screen with its saved join params,
+and `mount/2` runs again. Flare restores nothing on its own except `global_keys`. In
+`mount/2` the developer chooses the source:
+
+```elixir
+def mount(_params, socket) do
+  # Option A: DB only (store never touched)
+  tab = Settings.get_tab(socket.user_id)
+
+  # Option B: store first, DB as fallback
+  tab = get_user_state(socket, :flare_tab) || Settings.get_tab(socket.user_id) || "overview"
+
+  # Option C: store with a plain default
+  # tab = get_user_state(socket, :flare_tab, "overview")
+
+  {:ok, assign(socket, flare_tab: tab)}
+end
+```
+
+If you only do DB operations, that works fine; the framework never forces the store.
+`get_user_state` returns `nil` (or your default) when nothing is stored or the idle timeout
+cleared it, so the `||` fallback to the DB is the safe pattern.
 
 ### `local_` variables
 
@@ -961,6 +1104,35 @@ non-nil primitives. 3. Read fields with `getStringFromDict` / `getIntegerFromDic
 `getNumberFromDict` / `getBooleanFromDict` / `getDictFromDict` / `getArrayFromDict`.
 4. Always set `data_element_name`. 5. Loop actions carry data in `action.url` with
 `encodeUri`, **never** in `payload`.
+
+**Prefer pagination.** Diffing is flat-key, so changing one list element resends the
+**whole** array on every patch. Keep arrays small: assign only the current page from the
+database (for example 20 rows) plus `flare_page` and `flare_has_more`, and add
+"Previous" / "Next" (or "Load more") actions. Send the whole table only when it is
+known to be small (a few dozen rows at most).
+
+```elixir
+@page_size 20
+
+def mount(_params, socket), do: {:ok, load_page(socket, 1)}
+
+def handle_event("next_page", _p, socket),
+  do: {:noreply, load_page(socket, socket.assigns.flare_page + 1)}
+
+def handle_event("prev_page", _p, socket),
+  do: {:noreply, load_page(socket, max(socket.assigns.flare_page - 1, 1))}
+
+defp load_page(socket, page) do
+  # fetch one extra row to know whether another page exists
+  rows = Tasks.list_for_user(socket.user_id, limit: @page_size + 1, offset: (page - 1) * @page_size)
+
+  assign(socket,
+    flare_page: page,
+    flare_has_more: length(rows) > @page_size,
+    flare_tasks: rows |> Enum.take(@page_size) |> Enum.map(&row/1)
+  )
+end
+```
 
 ### Pending-state UI
 
@@ -1914,6 +2086,13 @@ Use `put_user_state` + `get_user_state` in `mount/2`, or list the key in `global
 
 **`put_user_state` raises `ArgumentError`**: the key is not an atom starting with `flare_`,
 or the value is `nil` (use `delete_user_state`).
+
+**A value reset after Back although I called `put_user_state`**: the idle timeout
+(`user_state_timeout`) cleared the store. It is only a cache. Use
+`get_user_state(socket, :flare_x) || db_value` in `mount/2`.
+
+**Screens with long lists feel slow**: the whole array is resent on every patch. Paginate
+on the server (see [Repeating lists](#repeating-lists-item_builder)).
 
 **`:auto` did not update another screen**: the key is not declared in *that* screen's
 `state/*.json`.
